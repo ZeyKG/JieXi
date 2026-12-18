@@ -23,3 +23,9 @@
 *.pem
 *.dpapi
 **/__pycache__/
+
+/.vibelab/
+/icon.jpg
+/landscape.jpg
+/detail.jpg
+/square.jpg
