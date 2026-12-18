@@ -1,0 +1,38 @@
+// "Accretion [312]" by Xor (@XorDev), 2025-06-23.
+// https://www.shadertoy.com/view/WcKXDV
+// SPDX-License-Identifier: CC-BY-NC-SA-4.0
+// https://creativecommons.org/licenses/by-nc-sa/4.0/
+// HLSL adaptation for JieXi: GLSL post-increments expanded explicitly,
+// undefined locals initialized, direction supplied by the caller, RGB only.
+// The final tanh input is bounded where float precision already rounds to 1.
+// This adaptation is made available under the same license.
+
+#pragma once
+
+float3 JXAccretion(float3 ImageRay, float Seconds)
+{
+    float3 Direction = normalize(ImageRay);
+    float Z = 0.;
+    float3 Sum = 0.;
+    [loop] for (int I = 1; I <= 20; ++I)
+    {
+        float3 P = Z * Direction + .1;
+        P = float3(atan2(P.y / .2, P.x) * 2., P.z / 3., length(P.xy) - 5. - Z * .2);
+        [unroll] for (int D = 1; D <= 7; ++D)
+        {
+            P += sin(P.yzx * D + Seconds + .3 * I) / D;
+        }
+        float Distance = length(float4(.4 * cos(P) - .4, P.z));
+        Z += Distance;
+        Sum += (1. + cos(P.x + I * .4 + Z + float3(6., 1., 2.))) / max(1.e-7,Distance);
+    }
+    return tanh(min(10.,Sum*Sum / 400.));
+}
+
+// Shadertoy's I is a bottom-left pixel center, and the source uses
+// iResolution.xyx. In particular, the third component is -width.
+float3 JXAccretionImage(float2 PixelFromTop, float2 Size, float Seconds)
+{
+    float2 I = float2(PixelFromTop.x, Size.y - PixelFromTop.y);
+    return JXAccretion(float3(I+I,0.) - Size.xyx, Seconds);
+}

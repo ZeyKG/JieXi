@@ -1,0 +1,50 @@
+#include "/Engine/Private/Common.ush"
+
+float4x4 RiftRelativeToClip;
+StructuredBuffer<float4> RiftSurfaceVertices;
+
+struct FRiftSurfaceVaryings
+{
+    float4 Clip : SV_POSITION;
+    float3 Coordinates : TEXCOORD0;
+    float CameraZ : TEXCOORD1;
+    nointerpolation float Tip : TEXCOORD2;
+};
+
+FRiftSurfaceVaryings MainVS(uint VertexID : SV_VertexID)
+{
+    // Each independent sheet contains 168 x 12 quads.
+    const uint Quad = VertexID / 6u;
+    const uint Strip = Quad / (168u * 12u);
+    const uint Cell = Quad % (168u * 12u);
+    const uint A = Strip * 169u * 13u + (Cell / 12u) * 13u + Cell % 12u;
+    const uint Corner = VertexID % 6u;
+    const uint Row = (Corner == 2u || Corner == 3u || Corner == 5u) ? 13u : 0u;
+    const uint Col = (Corner == 1u || Corner >= 4u) ? 1u : 0u;
+    const uint Index = 2u * (A + Row + Col);
+    const float4 Point = RiftSurfaceVertices[Index];
+    FRiftSurfaceVaryings Out;
+    Out.Clip = mul(float4(Point.xyz, 1.0), RiftRelativeToClip);
+    Out.CameraZ = Out.Clip.w;
+    Out.Coordinates = float3(Point.w, RiftSurfaceVertices[Index + 1u].xy);
+    Out.Tip = RiftSurfaceVertices[Index + 1u].w;
+    return Out;
+}
+
+
+float4 MainPS(FRiftSurfaceVaryings In, out float Priority : SV_Depth) : SV_Target0
+{
+    // A transparent edge must not erase a luminous fold behind it. Prefer
+    // covered parts and use depth to break ties.
+    float RiftActiveTip = In.Tip;
+    float U = In.Coordinates.x + 3.;
+    float Edge = abs(2.*abs(In.Coordinates.z) - 3.);
+    float Body = (1.-smoothstep(.32,.93,Edge)) * (1.-smoothstep(6.32,7.,U))
+               * smoothstep(0.,.85,RiftActiveTip-U+smoothstep(5.9,7.,RiftActiveTip)) * smoothstep(.42,1.58,U);
+    Priority = .02 + .79*Body + .18*80./(80.+In.CameraZ);
+    Priority *= smoothstep(10.,28.,In.CameraZ);
+
+    // Interpolate view depth explicitly in centimetres, with the same
+    // perspective correction as the rest of the sample.
+    return float4(In.Coordinates, In.CameraZ);
+}
