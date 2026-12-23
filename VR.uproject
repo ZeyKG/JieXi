@@ -14,7 +14,10 @@
 		{
 			"Name": "ElectraPlayer",
 			"Enabled": true,
-			"PlatformAllowList": [ "Win64", "Android" ]
+			"PlatformAllowList": [
+				"Win64",
+				"Android"
+			]
 		},
 		{
 			"Name": "B1DualGun",
@@ -91,6 +94,10 @@
 		},
 		{
 			"Name": "NiagaraFluids",
+			"Enabled": true
+		},
+		{
+			"Name": "MovieRenderPipeline",
 			"Enabled": true
 		}
 	],

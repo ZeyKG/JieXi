@@ -10,7 +10,10 @@
 #include "IXRTrackingSystem.h"
 #if WITH_JX_PICO_ROOM_SCENE
 #include "JXPicoSceneSource.h"
+#include "WristUI/JXWristUI.h"
 #include "PICO_HMDFunctionLibrary.h"
+#include "IHeadMountedDisplay.h"
+#include "IXRTrackingSystem.h"
 #include "HAL/IConsoleManager.h"
 #endif
 
@@ -163,19 +166,47 @@ struct FJXFrameWindow
 }
 #endif
 
+#if WITH_JX_PICO_ROOM_SCENE
+static TAutoConsoleVariable<float> CVarJXRecommendedDensity(
+    TEXT("jx.RecommendedDensity"),0.f,TEXT("World floor for adaptive quality only."));
+static TAutoConsoleVariable<float> CVarJXSpaceProDensity(
+    TEXT("jx.SpaceProDensity"),0.f,TEXT("Adaptive world floor on Space Pro."));
+#endif
+
 void AJXWallConcert::SetStagePerformance(bool bCombat)
 {
 #if WITH_JX_PICO_ROOM_SCENE
-    if (bStagePerformanceRequested == bCombat) return;
+    const int32 Quality=WristUI ? WristUI->PictureQuality : 1;
+    if (bStagePerformanceRequested!=bCombat || AppliedQuality!=Quality)
+    {
+        // Zero hands control back to the PICO adaptive scaler, as in the
+        // competition build. Only the world viewport is scaled, never the cue quad.
+        const float Density=!bCombat || Quality==2 ? 1.f : Quality==0 ? .60f : 0.f;
+        if(auto* PixelScale=IConsoleManager::Get().FindConsoleVariable(TEXT("r.PICO.DynamicResolution.PixelDensity")))
+            PixelScale->Set(Density,ECVF_SetByCode);
+        const auto* HMD=GEngine && GEngine->XRSystem.IsValid() ? GEngine->XRSystem->GetHMDDevice() : nullptr;
+        const FString Device=HMD ? HMD->GetHMDName().ToString() : FString();
+        // Match the PICO SDK profile name as well as the product name.
+        const bool bSpacePro=Device.Equals(TEXT("swan"),ESearchCase::IgnoreCase) ||
+            Device.Contains(TEXT("Space Pro")) || Device.Contains(TEXT("SpacePro"));
+        const float WorldFloor=bCombat && Quality==1 ? FMath::Clamp(
+            bSpacePro ? CVarJXSpaceProDensity.GetValueOnGameThread() : CVarJXRecommendedDensity.GetValueOnGameThread(),
+            0.f,1.f) : 0.f;
+        if(auto* FloorVar=IConsoleManager::Get().FindConsoleVariable(TEXT("r.PICO.DynamicResolution.WorldFloor")))
+            FloorVar->Set(WorldFloor,ECVF_SetByCode);
+        const bool SuperResolution=bCombat && (Quality==2 || WorldFloor>0.f);
+        if(auto* SR=IConsoleManager::Get().FindConsoleVariable(TEXT("r.Mobile.PICO.EnableSuperResolution")))
+            SR->Set(SuperResolution?1:0,ECVF_SetByCode);
+        AppliedQuality=Quality;
+        UE_LOG(LogTemp,Display,TEXT("JX_QUALITY applied=%d combat=%d override=%.2f super=%d floor=%.2f hmd=%s"),
+            Quality,bCombat,Density,SuperResolution,WorldFloor,*Device);
+    }
+    if(bStagePerformanceRequested==bCombat) return;
     bStagePerformanceRequested = bCombat;
     // The runtime retains thermal control. Never use the short-lived boost level.
     const auto Level = bCombat ? EPerfSettingsLevelPICO::SustainedHigh : EPerfSettingsLevelPICO::SustainedLow;
     const bool CPU = UHMDFunctionLibraryPICO::SetPerformanceSettingsPICO(EPerfSettingsDomainPICO::CPU, Level);
     const bool GPU = UHMDFunctionLibraryPICO::SetPerformanceSettingsPICO(EPerfSettingsDomainPICO::GPU, Level);
-    // The menu's MR lens and cinema keep the full world viewport. During combat
-    // the PICO runtime chooses the primary fraction within the configured limits.
-    if (auto* PixelScale = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PICO.DynamicResolution.PixelDensity")))
-        PixelScale->Set(bCombat ? 0.f : 1.f, ECVF_SetByCode);
     UE_LOG(LogTemp, Display, TEXT("JX_PERF_REQUEST combat=%d cpuAccepted=%d gpuAccepted=%d"), bCombat, CPU, GPU);
 #endif
 }
@@ -202,7 +233,8 @@ void AJXWallConcert::UpdateXRRoom()
     Room->UpdateMobileRoom(Available);
 #if WITH_JX_PICO_ROOM_SCENE
     if(!GetGameInstance() || !GEngine || !GEngine->XRSystem.IsValid())return;
-    SetStagePerformance(State==EState::Playing || State==EState::Practice);
+    SetStagePerformance(State==EState::Playing || State==EState::Practice ||
+        State==EState::Loading || State==EState::Preroll);
     auto* Source=GetGameInstance()->GetSubsystem<UJXPicoSceneSource>();
     if(!Source)return;
     const bool Hub=State==EState::Songs && !IsOpeningPlaying() && !WristCapturesInput() &&

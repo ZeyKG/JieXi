@@ -1,5 +1,8 @@
 #include "JXWallConcert.h"
 #include "JXOpeningSession.h"
+#if WITH_JX_PICO_ROOM_SCENE
+#include "PipelineStateCache.h"
+#endif
 #if PLATFORM_ANDROID
 #include "JXOpenXR.h"
 #include "JXMobileCubeFlow.h"
@@ -1073,6 +1076,7 @@ bool AJXWallConcert::IsPulseGroveStage() const
 void AJXWallConcert::Start()
 {
     if(!Track || (Song==2 && Notes.IsEmpty()))return;
+    PrecacheDeadline=0.;
     if (OpeningSession) OpeningSession->SetLobby(false, .54f);
     ClearUIFocus();
     if (AJXAstralEyeSky* Sky = AstralEyeSky.Get()) Sky->HideForRound();
@@ -1189,7 +1193,7 @@ void AJXWallConcert::PrepareWorld()
     {
         AJXPulsePlayerStart* PulseStart=nullptr;
 #if PLATFORM_ANDROID
-        int32 RetiredDetails=0, RetiredBeams=0, RetiredPreview=0, FarMeshes=0;
+        int32 RetiredDetails=0, RetiredBeams=0, RetiredPreview=0, FarMeshes=0, RetiredFill=0, PropLODs=0;
 #endif
         for(AActor* A:Stream->GetLoadedLevel()->Actors)
         {
@@ -1218,7 +1222,26 @@ void AJXWallConcert::PrepareWorld()
                 if (Light->Mobility!=EComponentMobility::Movable)
                     Light->SetMobility(EComponentMobility::Movable);
 #if PLATFORM_ANDROID
+#if WITH_JX_PICO_ROOM_SCENE
+                Light->SetCastShadows(false);
+                // Cull fixed decorative fills in arena coordinates, never attached
+                // boss, projectile or interaction lights. Leave key and baked lighting.
+                if (auto* Fill=Cast<UPointLightComponent>(Light);
+                    Fill && A->GetRootComponent()==Fill && !Fill->GetAttachParent() &&
+                    Fill->GetClass()==UPointLightComponent::StaticClass())
+                {
+                    const FVector Pos=Fill->GetRelativeLocation();
+                    const double Edge=Fill->AttenuationRadius;
+                    const double Keep=bPulseGrove || IsAstralBossStage() ? 1800. : 950.;
+                    if (Pos.Z+Edge < -80. || FVector::DistSquared(Pos,FVector(0.,0.,165.))>FMath::Square(Keep+Edge))
+                    {
+                        Fill->SetVisibility(false,false);
+                        ++RetiredFill;
+                    }
+                }
+#else
                 if (Light->IsA<UPointLightComponent>()) Light->SetCastShadows(false);
+#endif
 #endif
             }
 #if PLATFORM_ANDROID
@@ -1275,7 +1298,21 @@ void AJXWallConcert::PrepareWorld()
                         FMath::Abs(Bounds.GetCenter().Y)<250. && Bounds.GetCenter().X>500. && Bounds.GetCenter().X<2500.;
                     const bool bUnderStage=bPulseGrove && Name==TEXT("SM_LiftGuideMast") &&
                         Part->Mobility==EComponentMobility::Static && Bounds.Max.Z < -300.;
-                    if (bPreview || bBeam || bDistantHousing || bBuriedTrim || bUnderStage)
+                    // Cull only static scenery, never flying cars, combat proxies or room geometry.
+                    bool bBackdrop=false;
+#if WITH_JX_PICO_ROOM_SCENE
+                    if (Part->Mobility==EComponentMobility::Static)
+                    {
+                        const bool bTrim=MeshName.StartsWith(TEXT("SM_Brutalist_")) ||
+                            MeshName.StartsWith(TEXT("SM_S6_")) || MeshName.StartsWith(TEXT("SM_S1_")) ||
+                            MeshName.StartsWith(TEXT("SM_S5_")) || MeshName.StartsWith(TEXT("SM_S2_"));
+                        const double D2=Bounds.ComputeSquaredDistanceToPoint(FVector(0,0,165));
+                        bBackdrop=(bTrim && (Bounds.Max.Z < -180. ||
+                            (D2>FMath::Square(1350.) && Bounds.GetExtent().SizeSquared()<D2*.0144))) ||
+                            (bPulseGrove && A->ActorHasTag(TEXT("JX_WyrFarBeam")) && D2>FMath::Square(12000.));
+                    }
+#endif
+                    if (bPreview || bBeam || bDistantHousing || bBuriedTrim || bUnderStage || bBackdrop)
                     {
                         Part->SetVisibility(false,false);
                         Part->SetCastShadow(false);
@@ -1312,6 +1349,16 @@ void AJXWallConcert::PrepareWorld()
                     (bInstanced && MeshName.StartsWith(TEXT("SM_S6_")));
                 // Flying props approach the player. Never lock those to their distant shape.
                 const bool bProp=Name==TEXT("SM_Sedan_01a") || Name==TEXT("SM_SUV_01a") || Name==TEXT("SM_WyrChair");
+#if WITH_JX_PICO_ROOM_SCENE
+                if(bProp && Last>0 && !bInstanced)
+                {
+                    // At rest these vehicles and chairs are far scenery. One step
+                    // below full detail still retains their close-range silhouette.
+                    Part->bOverrideMinLOD=true;
+                    Part->MinLOD=1;
+                    ++PropLODs;
+                }
+#endif
                 if(!bProp && (bFar || bBuried)) Part->SetCastShadow(false);
                 if(!bProp && Last>0 && (bFar || bBuried || (bSet && DistanceSq>FMath::Square(800.))))
                 {
@@ -1339,8 +1386,8 @@ void AJXWallConcert::PrepareWorld()
             for(auto* C:TInlineComponentArray<UAudioComponent*>(A)){C->bAutoActivate=false;C->Stop();}
         }
 #if PLATFORM_ANDROID
-        UE_LOG(LogTemp,Display,TEXT("JX_ARENA pruned preview=%d detail=%d belowBeams=%d lodOverrides=%d"),
-            RetiredPreview,RetiredDetails,RetiredBeams,FarMeshes);
+        UE_LOG(LogTemp,Display,TEXT("JX_ARENA pruned preview=%d detail=%d belowBeams=%d lodOverrides=%d fills=%d propLOD=%d"),
+            RetiredPreview,RetiredDetails,RetiredBeams,FarMeshes,RetiredFill,PropLODs);
 #endif
         if (!bPulseGrove)
             if (AJXCityHandPhase* Phase = CityHandPhase.Get())
@@ -1524,6 +1571,15 @@ void AJXWallConcert::BeginRoundAudio()
     // enters Preroll when the room can take input. Let that tick start the
     // original PCM at zero instead of losing the first seconds behind loading.
     if (State==EState::Loading) return;
+    // The first visible frame can still queue hundreds of pipelines. Give the
+    // worker pool a bounded head start while the room is already rendering.
+    // Never stall the game thread or change the playback clock after it starts.
+    if (State==EState::Preroll && !Wave && PipelineStateCache::NumActivePrecacheRequests()>0)
+    {
+        const double Now=FPlatformTime::Seconds();
+        if (PrecacheDeadline==0.) PrecacheDeadline=Now+1.5;
+        if (Now<PrecacheDeadline) return;
+    }
 #endif
     // A chart starting at sample zero still needs a playable breach and count-in.
     // Wait for the room only for these early openings. PCM and chart times stay unchanged.

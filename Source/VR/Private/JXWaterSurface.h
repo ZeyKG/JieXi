@@ -91,7 +91,33 @@ struct FSurface
         const FVector U=Across(Axis),V=Axis^U;
         TArray<FVector,TInlineAllocator<33>> Ring;
         Ring.SetNumUninitialized(N+1);
-        for(int I=0;I<=N;++I)Ring[I]=Plane(U,V,Tau*I/N);
+#if WITH_JX_PICO_ROOM_SCENE
+        // Cloud grids reuse the same longitudes each frame. Cache their unit
+        // vectors once, retaining all vertex positions, seams and seeds.
+        struct FCircleTable
+        {
+            FVector2D Direction[17][33];
+            FCircleTable()
+            {
+                for (int Step=1;Step<=16;++Step)
+                    for (int I=0;I<=Step*2;++I)
+                    {
+                        const double Angle=Tau*I/(Step*2);
+                        Direction[Step][I]=FVector2D(C(Angle),S(Angle));
+                    }
+            }
+        };
+        static const FCircleTable Table;
+        if(Steps>=1 && Steps<=16)
+        {
+            const auto* Basis=Table.Direction[Steps];
+            for(int I=0;I<=N;++I)Ring[I]=U*Basis[I].X+V*Basis[I].Y;
+        }
+        else
+#endif
+        {
+            for(int I=0;I<=N;++I)Ring[I]=Plane(U,V,Tau*I/N);
+        }
         for(int J=0;J<=Steps;++J)
         {
             const double Phi=UE_PI*(double(J)/Steps-.5),Width=C(Phi);

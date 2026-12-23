@@ -52,7 +52,8 @@ public:
     bool bGuide=false;
     float SeenHands=0, FocusTime=0;
     int32 Hover = -1;
-    float WristFocus[8]={};
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Wrist") int32 PictureQuality=1;
+    float WristFocus[11]={};
     int32 WristSelection=4;
     float Phase = 0.f;
     FVector Dial = FVector::ZeroVector;

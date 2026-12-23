@@ -1,4 +1,4 @@
-# 1.0 构建与维护
+# 1.1 构建与维护
 
 本次发布目标是 VRPico，入口地图为 /Game/BetweenWorlds/Maps/L_JX_WallRoom。发行包使用 Vulkan、Android ARM64、ASTC 和 PicoRoom 配置。开发包记录性能日志，发行包关闭开发用模拟输入。
 
@@ -13,11 +13,16 @@
 5. 在工程根目录运行 PowerShell。将引擎路径替换成本机路径。
 
 ```powershell
-.\Tools\PICO\Build-Android.ps1 -EngineRoot 'D:\UE_5.8' -Distribution -SkipEditorBuild -OutputDirectory "$PWD\Builds\JieXi_1.0_Competition\Pico"
+.\Tools\PICO\Build-Android.ps1 -EngineRoot 'D:\UE_5.8' -Distribution -SkipEditorBuild -OutputDirectory "$PWD\Builds\JieXi_1.1_Competition\Pico"
 ```
 
 主安装包为 VRPico-Android-Shipping-arm64.apk。AFS 前缀文件只与开发工具相关。用 Android 构建工具的 aapt2 dump badging 和 apksigner verify --verbose --print-certs 验证。安装目标须具备对应运行时与手势能力。测试签名与发行签名不可直接互相覆盖，切换时先独立备份存档。
 
+
+## 1.1 运行配置
+
+请恢复 1.1 对应的受控插件和字体资源。PICOOpenXR 的本地适配包含 r.PICO.DynamicResolution.WorldFloor 支持。它仅限制自动分辨率下限，不改变流畅和清晰手动档。推荐档在 PICO 4 Ultra 上的下限为 0.72，在识别到 Space Pro 时下限为 0.75，允许系统在轻负载时提高。程序请求 72 Hz，运行时能否接受由设备决定。发行包使用 PicoRoom 配置。
+
 ## 验证范围
 
-桌面验证包括视口、四种拳套、顺时针入口与难度界面。移植阶段在官方模拟器以双手水元素跑完倒悬之城困难模式，在 PICO 4 Ultra 上采样开发版。提交前还需单独核查发行包冷启动、退出与恢复、全部三关及结算、持续运行、手势与权限、存档、设备兼容性、素材授权及性能。本仓库不包含设备序列号或个人成绩。
+1.1 发行包已在 PICO 官方模拟器由 1.0 覆盖升级，验证了冷启动、片头和「顺时针旋转黑洞」提示。PICO Space Pro 的目标为 72 FPS，实际帧率和清晰度待真机验证。 比赛使用相同包名和签名，可在 1.0 基础上覆盖安装。模拟器临时使用 skiagl，随后恢复了原值。正式包的完整关卡、手势、持续运行及退出恢复仍需在目标头显验证。

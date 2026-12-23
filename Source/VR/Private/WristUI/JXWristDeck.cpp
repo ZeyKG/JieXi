@@ -9,6 +9,7 @@
 #include "Components/WidgetComponent.h"
 #include "Components/Image.h"
 #include "Engine/Font.h"
+#include "../JXGameFont.h"
 #include "Engine/Engine.h"
 #include "Kismet/GameplayStatics.h"
 #include "AudioDevice.h"
@@ -188,7 +189,7 @@ FLinearColor AJXWristUI::MarkColor(int Index)const{
     return WristArt::Hex(Tints[FMath::Clamp(Index,0,3)]);
 }
 void AJXWristUI::InitDeck(){
-    InterfaceFont=LoadObject<UFont>(nullptr,TEXT("/Game/WristLab/Fonts/F_AaGouChengZhuYi.F_AaGouChengZhuYi"));
+    InterfaceFont=JXGameFont::Load();
     ensure(InterfaceFont);
     LoadMarks();
     auto Plane=[&](FName Name,int Width,int Height){

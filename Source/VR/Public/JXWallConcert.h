@@ -236,6 +236,8 @@ private:
     uint64 MobileRoomRevision=0;
     bool bMobileCamera=false;
     bool bStagePerformanceRequested=false;
+    int32 AppliedQuality=INDEX_NONE;
+    double PrecacheDeadline=0.;
     void SetStagePerformance(bool bCombat);
     void UpdateXRRoom();
     friend class AJXWristUI;

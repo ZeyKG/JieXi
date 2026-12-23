@@ -1,4 +1,5 @@
 #include "JXWristUI.h"
+#include "Misc/ConfigCacheIni.h"
 #include "../JXXRInteraction.h"
 #include "../JXGloveTracking.h"
 #include "ArmSurface.h"
@@ -102,6 +103,11 @@ void AJXWristUI::BeginPlay()
 {
     Super::BeginPlay();
     Game=CastChecked<AJXWallConcert>(GetOwner());
+    int32 SavedQuality=1;
+    if(GConfig && GConfig->GetInt(TEXT("JieXi.Display"),TEXT("Quality"),SavedQuality,GGameUserSettingsIni)
+        && SavedQuality>=0 && SavedQuality<=2)
+        PictureQuality=SavedQuality;
+    UE_LOG(LogTemp,Display,TEXT("JX_QUALITY loaded=%d"),PictureQuality);
     bXR=bRoom=Game->UsesGloveAim();
     Left->SetVisibility(false);
     Right->SetVisibility(false);
@@ -612,7 +618,24 @@ void AJXWristUI::Home()
 
 void AJXWristUI::Select(int32 Action)
 {
-    if(Action<0||Phase<1)return;
+    if(Action<0||Phase<1||bGuide)return;
+    if(Action>=8 && Action<=10)
+    {
+        if(PictureQuality!=Action-8)
+        {
+            PictureQuality=Action-8;
+            if(GConfig)
+            {
+                GConfig->SetInt(TEXT("JieXi.Display"),TEXT("Quality"),PictureQuality,GGameUserSettingsIni);
+                GConfig->Flush(false,GGameUserSettingsIni);
+            }
+            Game->PlayUISound(EJXUISound::Click);
+            UE_LOG(LogTemp,Display,TEXT("JX_QUALITY selected=%d"),PictureQuality);
+        }
+        WristSelection=Action;
+        Menu->RequestRedraw();
+        return;
+    }
     bPauseShortcut=false;
     if(bInLobby)
     {
@@ -1265,10 +1288,12 @@ bool AJXWristUI::Frame(APlayerController* PC,float Dt)
             const int Step=MenuStep(PC);
             if(Step){
                 bPauseShortcut=false;
-                const int Order[]={2,5,3,4,6,7};
+                const int Order[]={8,9,10,2,5,3,4,6,7};
                 int Row=0;
                 for(int i=0;i<UE_ARRAY_COUNT(Order);++i)if(WristSelection==Order[i])Row=i;
-                WristSelection=Order[FMath::Clamp(Row+Step,(CanPause()||CanTeach())?0:1,InPractice()?3:CanTeach()?5:4)];
+                Row+=Step;
+                if(Row==3 && !CanPause() && !CanTeach())Row+=Step;
+                WristSelection=Order[FMath::Clamp(Row,0,InPractice()?6:CanTeach()?8:7)];
             }
         }
         if(!Click&&Key(EKeys::Enter))RequestPanel(WristSelection);

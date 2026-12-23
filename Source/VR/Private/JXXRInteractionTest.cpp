@@ -87,15 +87,19 @@ bool FJXXRInteractionTest::RunTest(const FString&)
     TestTrue(TEXT("Inside tolerates jitter"),InSocket(13.8,true,false));
     TestFalse(TEXT("Same jitter cannot start drop"),InSocket(13.8,false,false));
     const FVector Aim=FVector::ForwardVector;
-    TestTrue(TEXT("Near shot corrects toward target"),GuideShot(Aim,{100.,9.,0.}).Y>0.);
-    TestTrue(TEXT("26 degree punch guides to body"),GuideShot(Aim,{100.,49.,0.}).Equals(FVector(100.,49.,0.).GetSafeNormal()));
-    TestTrue(TEXT("Wrong direction remains a miss"),GuideShot(Aim,{100.,55.,0.})==Aim);
+    const FVector Wide=Aim.RotateAngleAxis(37.9,FVector::UpVector);
+    const FVector Outside=Aim.RotateAngleAxis(38.1,FVector::UpVector);
+    TestTrue(TEXT("Near shot accepts body"),AcceptsBossAim(Aim,{100.,9.,0.},FVector::ZeroVector));
+    TestTrue(TEXT("37.9 degree punch accepts body"),AcceptsBossAim(Aim,Wide*700.,Outside));
+    TestTrue(TEXT("Core visible beside torso accepts punch"),AcceptsBossAim(Aim,Outside,Wide*450.));
+    TestFalse(TEXT("Both outside 38 degrees"),AcceptsBossAim(Aim,Outside,Outside*500.));
+    TestFalse(TEXT("Invalid direction is never assisted"),AcceptsBossAim(FVector::ZeroVector,Aim,Aim));
     TestTrue(TEXT("Late opposite punch finishes a pair"),CanFinishPair(1,1,12.,12.96));
     TestFalse(TEXT("Repeated same hand cannot finish"),CanFinishPair(2,1,12.,12.1));
     TestFalse(TEXT("Pair timeout"),CanFinishPair(2,0,12.,13.01));
     TestFalse(TEXT("Earlier input cannot finish"),CanFinishPair(2,0,12.,11.99));
     TestFalse(TEXT("Closed pair cannot score twice"),CanFinishPair(3,1,12.,12.05));
-    TestTrue(TEXT("Target behind player ignored"),GuideShot(Aim,{-100.,1.,0.})==Aim);
+    TestTrue(TEXT("Target behind player ignored"),!AcceptsBossAim(Aim,{-100.,1.,0.},-Aim));
     return true;
 }
 #endif

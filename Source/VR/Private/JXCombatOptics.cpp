@@ -32,7 +32,7 @@
 #include "HAL/IConsoleManager.h"
 
 static TAutoConsoleVariable<float> CVarJXFilmScale(
-    TEXT("jx.WaterFilmScale"), .625f,
+    TEXT("jx.WaterFilmScale"), .50f,
     TEXT("Stereo water film shading scale. 1 uses the original inline path."),
     ECVF_RenderThreadSafe);
 
@@ -60,7 +60,9 @@ class FJXCombatOpticsPS final : public FGlobalShader
     DECLARE_GLOBAL_SHADER(FJXCombatOpticsPS);
     SHADER_USE_PARAMETER_STRUCT(FJXCombatOpticsPS,FGlobalShader);
     // 0 composite, 1 local, 2 inline water, 3 film grid, 4 full-res composition.
-    class FMode : SHADER_PERMUTATION_INT("JX_OPTICS_MODE",5);
+    // 5 reads the matching XR slice directly into the water grid. 6 blends that
+    // grid over the existing target, without binding that target as an input.
+    class FMode : SHADER_PERMUTATION_INT("JX_OPTICS_MODE",7);
     using FPermutationDomain=TShaderPermutationDomain<FMode>;
     BEGIN_SHADER_PARAMETER_STRUCT(FParameters,)
         SHADER_PARAMETER_TEXTURE(Texture2D, Field)
@@ -70,6 +72,8 @@ class FJXCombatOpticsPS final : public FGlobalShader
         SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneEye)
         SHADER_PARAMETER_SAMPLER(SamplerState, SceneEyeSampler)
         SHADER_PARAMETER_RDG_TEXTURE(Texture2D, WaterFilm)
+        SHADER_PARAMETER_RDG_TEXTURE(Texture2DArray, WaterEye)
+        SHADER_PARAMETER(uint32, WaterSlice)
         SHADER_PARAMETER(FVector2f, FilmInvExtent)
         SHADER_PARAMETER(uint32, LocalMask)
         SHADER_PARAMETER(FMatrix44f, EyeRotation)
@@ -296,7 +300,7 @@ void FJXMobileFeedback::PostRenderViewFamily_RenderThread(FRDGBuilder& Graph,FSc
     // reusable scratch surface. Preserve the compositor's alpha and other eye.
     const FRDGTextureDesc Snapshot=FRDGTextureDesc::Create2D(Desc.Extent,Desc.Format,FClearValueBinding::None,
         TexCreate_ShaderResource|TexCreate_RenderTargetable|(Desc.Flags&TexCreate_SRGB));
-    FRDGTextureRef Copy=Graph.CreateTexture(Snapshot,TEXT("JXCombatEye"));
+    FRDGTextureRef Copy=nullptr;
     const float PrimaryScale=RenderFrame->PrimaryScale;
 #if WITH_JX_PICO_ROOM_SCENE
 #if !UE_BUILD_SHIPPING
@@ -385,22 +389,37 @@ void FJXMobileFeedback::PostRenderViewFamily_RenderThread(FRDGBuilder& Graph,FSc
                     FMath::Min(X1+4,R.Max.X),FMath::Min(Y1+4,R.Max.Y));
         }
         const FGlobalShaderMap* Map=GetGlobalShaderMap(V->GetShaderPlatform());
-        auto* In=Graph.AllocParameters<FJXEyeReadPS::FParameters>();
-        In->InputEye=Array?nullptr:Eyes;
-        In->InputEyes=Array?Eyes:nullptr;
-        In->SliceIndex=Eye;
-        In->RenderTargets[0]=FRenderTargetBinding(Copy,ERenderTargetLoadAction::ENoAction);
-        FJXEyeReadPS::FPermutationDomain Perm;
-        Perm.Set<FJXEyeReadPS::FArray>(Array);
-        const TShaderMapRef<FJXEyeReadPS> Read(Map,Perm);
-        FPixelShaderUtils::AddFullscreenPass(Graph,Map,RDG_EVENT_NAME("JXOpticsRead"),Read,In,ReadArea);
+        const bool bComposite=(Active & (1u|4u|8u|512u))!=0 || D[20].W>0.f || D[36].W>0.f;
+        const int32 RequestedMode=bComposite ? 0 : (Active&2u) ? 2 : 1;
+        bool bOnlyFilm=false;
+#if WITH_JX_PICO_ROOM_SCENE
+        const float FilmScale=FMath::Clamp(CVarJXFilmScale.GetValueOnRenderThread(),.5f,1.f);
+        const bool bGrid=RequestedMode==2 && D[11].W>0.f && FilmScale<1.f && GPixelFormats[PF_FloatRGBA].Supported;
+        bOnlyFilm=bGrid && Array && !VisibleMask;
+#endif
+        // No other lens to refract this eye. Do not copy the entire stereo buffer.
+        if(!bOnlyFilm)
+        {
+            if(!Copy) Copy=Graph.CreateTexture(Snapshot,TEXT("JXCombatEye"));
+            auto* In=Graph.AllocParameters<FJXEyeReadPS::FParameters>();
+            In->InputEye=Array?nullptr:Eyes;
+            In->InputEyes=Array?Eyes:nullptr;
+            In->SliceIndex=Eye;
+            In->RenderTargets[0]=FRenderTargetBinding(Copy,ERenderTargetLoadAction::ENoAction);
+            FJXEyeReadPS::FPermutationDomain Perm;
+            Perm.Set<FJXEyeReadPS::FArray>(Array);
+            const TShaderMapRef<FJXEyeReadPS> Read(Map,Perm);
+            FPixelShaderUtils::AddFullscreenPass(Graph,Map,RDG_EVENT_NAME("JXOpticsRead"),Read,In,ReadArea);
+        }
 
         auto* P=Graph.AllocParameters<FJXCombatOpticsPS::FParameters>();
         P->Field=RenderFrame->WaterField ? static_cast<FRHITexture*>(RenderFrame->WaterField.GetReference()) : GWhiteTexture->TextureRHI.GetReference();
         P->SheenField=RenderFrame->WaterSheen ? static_cast<FRHITexture*>(RenderFrame->WaterSheen.GetReference()) : GWhiteTexture->TextureRHI.GetReference();
         P->FieldSampler=TStaticSamplerState<SF_Trilinear,AM_Wrap,AM_Wrap,AM_Wrap>::GetRHI();
         P->SheenFieldSampler=TStaticSamplerState<SF_Trilinear,AM_Clamp,AM_Clamp,AM_Clamp>::GetRHI();
-        P->SceneEye=Copy;
+        P->SceneEye=bOnlyFilm ? nullptr : Copy;
+        P->WaterEye=nullptr;
+        P->WaterSlice=Eye;
         P->WaterFilm=nullptr;
         P->FilmInvExtent=FVector2f::ZeroVector;
         P->LocalMask=VisibleMask;
@@ -414,12 +433,10 @@ void FJXMobileFeedback::PostRenderViewFamily_RenderThread(FRDGBuilder& Graph,FSc
         P->RenderTargets[0]=FRenderTargetBinding(Eyes,ERenderTargetLoadAction::ELoad,0,Array?Eye:-1);
         for(int I=0;I<10;++I)
             if(VisibleMask & (1u<<I)) P->LensData[44+I]=LocalAnchors[I];
-        const bool bComposite=(Active & (1u|4u|8u|512u))!=0 || D[20].W>0.f || D[36].W>0.f;
         FJXCombatOpticsPS::FPermutationDomain Variant;
-        int32 Mode=bComposite ? 0 : (Active&2u) ? 2 : 1;
+        int32 Mode=RequestedMode;
 #if WITH_JX_PICO_ROOM_SCENE
-        const float FilmScale=FMath::Clamp(CVarJXFilmScale.GetValueOnRenderThread(),.5f,1.f);
-        if(Mode==2 && D[11].W>0.f && FilmScale<1.f && GPixelFormats[PF_FloatRGBA].Supported)
+        if(bGrid)
         {
             const FIntPoint Size(FMath::CeilToInt(R.Width()*FilmScale),FMath::CeilToInt(R.Height()*FilmScale));
             const auto FilmDesc=FRDGTextureDesc::Create2D(Size,PF_FloatRGBA,FClearValueBinding::None,
@@ -429,17 +446,18 @@ void FJXMobileFeedback::PostRenderViewFamily_RenderThread(FRDGBuilder& Graph,FSc
             *Pass=*P;
             Pass->FilmInvExtent=FVector2f(1.f/Size.X,1.f/Size.Y);
             Pass->RenderTargets[0]=FRenderTargetBinding(Film,ERenderTargetLoadAction::ENoAction);
-            Variant.Set<FJXCombatOpticsPS::FMode>(3);
+            Pass->WaterEye=bOnlyFilm ? Eyes : nullptr;
+            Variant.Set<FJXCombatOpticsPS::FMode>(bOnlyFilm ? 5 : 3);
             const TShaderMapRef<FJXCombatOpticsPS> FilmPS(Map,Variant);
             FPixelShaderUtils::AddFullscreenPass(Graph,Map,RDG_EVENT_NAME("JXWaterFilm"),FilmPS,Pass,
                 FIntRect(0,0,Size.X,Size.Y));
-            Mode=4;
+            Mode=bOnlyFilm ? 6 : 4;
             P->WaterFilm=Film;
 #if !UE_BUILD_SHIPPING
             static bool LoggedFilm=false;
             if(!LoggedFilm)
             {
-                UE_LOG(LogTemp,Display,TEXT("JX_OPTICS water film=%dx%d view=%dx%d"),Size.X,Size.Y,R.Width(),R.Height());
+                UE_LOG(LogTemp,Display,TEXT("JX_OPTICS water film=%dx%d view=%dx%d direct=%d"),Size.X,Size.Y,R.Width(),R.Height(),int32(bOnlyFilm));
                 LoggedFilm=true;
             }
 #endif
@@ -447,7 +465,12 @@ void FJXMobileFeedback::PostRenderViewFamily_RenderThread(FRDGBuilder& Graph,FSc
 #endif
         Variant.Set<FJXCombatOpticsPS::FMode>(Mode);
         const TShaderMapRef<FJXCombatOpticsPS> PS(Map,Variant);
-        FPixelShaderUtils::AddFullscreenPass(Graph,Map,RDG_EVENT_NAME("JXCombatOptics"),PS,P,Draw,TStaticBlendState<CW_RGBA>::GetRHI());
+        // UE stores remaining passthrough here. Zero source alpha contribution
+        // in the alpha channel and attenuate the destination exactly once.
+        FRHIBlendState* Blend=bOnlyFilm ?
+            TStaticBlendState<CW_RGBA,BO_Add,BF_One,BF_InverseSourceAlpha,BO_Add,BF_Zero,BF_InverseSourceAlpha>::GetRHI() :
+            TStaticBlendState<CW_RGBA>::GetRHI();
+        FPixelShaderUtils::AddFullscreenPass(Graph,Map,RDG_EVENT_NAME("JXCombatOptics"),PS,P,Draw,Blend);
         ++Eye;
     }
 }

@@ -2,15 +2,18 @@ param(
     [string]$EngineRoot = 'D:\UE_5.8',
     [string]$OutputDirectory,
     [switch]$ViveFocus3,
+    [switch]$LocalTrial,
     [switch]$Distribution,
     [switch]$SkipEditorBuild,
     [switch]$CookWithDebugGameEditor,
     [int]$MaxParallelActions = 0
 )
 $ErrorActionPreference = 'Stop'
+if ($LocalTrial -and ($Distribution -or $ViveFocus3)) { throw 'LocalTrial is a separate PICO development build.' }
 . (Join-Path $PSScriptRoot 'Use-AndroidToolchain.ps1')
 if (-not $OutputDirectory) {
     $subdir = if ($ViveFocus3) { 'JieXi_Focus3_Standalone' } else { 'JieXi_PICO_MusicMR' }
+    if ($LocalTrial) { $subdir = 'JieXi_PICO_Trial' }
     $OutputDirectory = Join-Path $picoProjectRoot "Builds\$subdir"
 }
 if (-not (Test-Path -LiteralPath (Join-Path $EngineRoot 'Engine\Binaries\Android\UnrealGame.target'))) {
@@ -65,8 +68,9 @@ if (-not $ViveFocus3) {
         $_.Name -eq 'JXPicoScene' -and 'Android' -in $_.PlatformAllowList
     })) { throw "JXPicoScene is not declared for Android in $picoProjectFile" }
     # The cook and the installed game each load the platform-specific PICO config.
-    $cookerOptions += '-CustomConfig=PicoRoom'
-    $deviceArgs += '-CustomConfig=PicoRoom', '-cmdline=-CustomConfig=PicoRoom'
+    $profile = if ($LocalTrial) { 'PicoTrial' } else { 'PicoRoom' }
+    $cookerOptions += "-CustomConfig=$profile"
+    $deviceArgs += "-CustomConfig=$profile", "-cmdline=-CustomConfig=$profile"
 }
 if ($CookWithDebugGameEditor) {
     $editorExe = Join-Path $EngineRoot 'Engine\Binaries\Win64\UnrealEditor-Win64-DebugGame-Cmd.exe'

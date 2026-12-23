@@ -23,7 +23,9 @@ inline float BossRimVisibility(float X, float Y)
     return FMath::Min(Top,Bottom);
 }
 inline constexpr double PairSeconds = 1.00;
-inline constexpr double AimCosine = .882947592859; // 28 degrees from the requested direction.
+// Only a graded boss strike can use this wider cone. The separate
+// 28-degree minion radius below, guard and wall sweeps stay unchanged.
+inline constexpr double AimCosine = .78801075360672; // cos(38 degrees)
 inline constexpr double AimSlope = .531709431661;
 
 inline double ReachRadius(double Depth, double Legacy)
@@ -123,10 +125,10 @@ struct FDialHand
 
 // Resolve the angle from the player's view. The actual flight still starts
 // at the glove and uses the same wall and boss sweeps as an unaided punch.
-inline FVector GuideShot(const FVector& Direction, const FVector& ToBody)
+inline bool AcceptsBossAim(const FVector& Direction, const FVector& ToBody, const FVector& ToCore)
 {
-    const FVector Axis=ToBody.GetSafeNormal();
-    return (Direction|Axis)>=AimCosine ? Axis : Direction;
+    const FVector Ray=Direction.GetSafeNormal();
+    return (Ray|ToBody.GetSafeNormal())>=AimCosine || (Ray|ToCore.GetSafeNormal())>=AimCosine;
 }
 
 inline bool InSocket(double Distance, bool AlreadyInside, bool Releasing)

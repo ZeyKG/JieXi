@@ -411,11 +411,12 @@ bool AJXWallConcert::FireShotAt(double Stamp,const FVector& Direction,double Raw
         {
             const FVector Target=GetAstralBoss()?AstralChestLocation():
                 Mesh->DoesSocketExist(Torso)?Mesh->GetSocketLocation(Torso):Mesh->Bounds.Origin;
-            const FVector ViewAxis=(Target-Eye).GetSafeNormal();
-            if (JXXRInteraction::GuideShot(Forward,ViewAxis).Equals(ViewAxis,1.e-6))
+            // Accept either the animated body or the matching visible beat core.
+            // Keep the shot in the physical collision path, even on assisted hits.
+            const FVector ContactPoint=ChargeCore && ChargeCore->IsVisible() && BreachCoreCue==Shot.Cue ?
+                ChargeCore->GetComponentLocation() : Target;
+            if (JXXRInteraction::AcceptsBossAim(Forward,Target-Eye,ContactPoint-Eye))
             {
-                const FVector ContactPoint=ChargeCore && ChargeCore->IsVisible() && BreachCoreCue==Shot.Cue ?
-                    ChargeCore->GetComponentLocation() : Target;
                 Forward=(ContactPoint-SpawnPoint).GetSafeNormal(UE_DOUBLE_SMALL_NUMBER,Forward);
                 // A valid follow-up must have time to reach the moving target.
                 // On dense charts shorten only the flight, never move a note.

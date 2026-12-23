@@ -57,21 +57,28 @@ public:
     // the letters, the desktop ray and the approaching right index finger.
     static FIntRect Button(int Id,bool Lobby,bool FourRows,bool History)
     {
+        if(Id>=8 && Id<=10)
+        {
+            const int X=22+(Id-8)*256;
+            return FIntRect(X,12,X+244,120);
+        }
         if(Lobby)return FIntRect(421,335,799,505);
         // Leave the lower edge clear of the bright wrist icons.
         if(Id<2)return FIntRect(34+166*Id,342,184+166*Id,History?422:452);
         if(Id==6)return History?FIntRect(34,422,350,508):FIntRect(34,452,350,560);
         if(Id==7)return FIntRect(34,508,350,594);
         const int Row=Id==2?0:Id==5?1:Id==3?2:3;
-        const int Center=FourRows ? 134+124*Row : 177+143*(Row-1);
-        return FIntRect(391,Center-60,777,Center+60);
+        const int Center=FourRows ? 187+117*Row : 207+150*(Row-1);
+        return FIntRect(391,Center-56,777,Center+56);
     }
     static int Hit(FVector2D UV,bool Lobby,bool FourRows,bool History)
     {
+        const FIntPoint Pixel(FMath::FloorToInt(UV.X),FMath::FloorToInt(UV.Y));
+        for(int I=8;I<=10;++I)if(Button(I,Lobby,FourRows,History).Contains(Pixel))return I;
         for(int I=Lobby?4:0;I<(Lobby?5:History?8:7);++I)
         {
             if(I==2&&!FourRows)continue;
-            if(Button(I,Lobby,FourRows,History).Contains(FIntPoint(FMath::FloorToInt(UV.X),FMath::FloorToInt(UV.Y))))return I;
+            if(Button(I,Lobby,FourRows,History).Contains(Pixel))return I;
         }
         return -1;
     }
@@ -109,9 +116,20 @@ public:
             Print.Type(Text,X,Y-5*Focus,FMath::RoundToInt(Size*(1+.08f*Focus)),
                 Reveal(Accent,Y),Center?.5:0.,Box.Width()-(Center?22:60));
         };
-        Print.Type(TEXT("音量"),52,134,42,Reveal(Print.Ink,134),0.,295);
-        Print.Type(FString::FromInt(P->VolumeSteps*10),41,260,121,Reveal(Print.Blue,260),0.,235);
-        Print.Type(TEXT("%"),346,294,49,Reveal(Print.Blue,294),1.,64);
+        const TCHAR* Modes[]={TEXT("流畅画质"),TEXT("推荐画质"),TEXT("清晰画质")};
+        for(int32 I=0;I<3;++I)
+        {
+            const bool Selected=P->PictureQuality==I;
+            Action(8+I,Modes[I],38,Selected?Print.Blue:Print.Ink);
+            if(!Selected)continue;
+            const float Mid=144.f+256.f*I;
+            TArray<FVector2f> Points={FVector2f(Mid-60,110),FVector2f(Mid+60,110)};
+            FSlateDrawElement::MakeLines(Out,++L,Geo.ToPaintGeometry(),Points,ESlateDrawEffect::None,
+                Reveal(Print.Blue,110),true,4.f);
+        }
+        Print.Type(TEXT("音量"),52,175,40,Reveal(Print.Ink,175),0.,295);
+        Print.Type(FString::FromInt(P->VolumeSteps*10),41,268,103,Reveal(Print.Blue,268),0.,231);
+        Print.Type(TEXT("%"),346,284,45,Reveal(Print.Blue,284),1.,64);
         Action(0,TEXT("-"),73,Print.Ink);
         Action(1,TEXT("+"),73,Print.Ink);
         if(!Lobby && !P->InPractice())Action(6,TEXT("调试音谱"),41,Print.Blue);

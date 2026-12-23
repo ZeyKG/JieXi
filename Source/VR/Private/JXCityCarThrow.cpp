@@ -102,6 +102,14 @@ void CreateFlames(FFlames& Flames, AActor& Owner, UStaticMeshComponent& Car, UNi
     for (int32 I = 0; I < Plumes; ++I)
     {
         UNiagaraComponent* Fire = CreateFX(Owner, Car, System);
+        #if WITH_JX_PICO_ROOM_SCENE
+        // Keep the red flame, bright ribbon and foreground sparks. Do not
+        // simulate the overlapping dark trails and lens bursts on every car.
+        if (Fire)
+            for (const FName Emitter : {FName(TEXT("Trail_Black")), FName(TEXT("Sparks_Black")),
+                FName(TEXT("Reflaction")), FName(TEXT("Wave_Burst"))})
+                Fire->SetEmitterEnable(Emitter, false);
+#endif
         if (I != 0)
             for (const FName Emitter : {FName(TEXT("Trail_Color")), FName(TEXT("Trail_Black")), FName(TEXT("Sparks_Black")),
                 FName(TEXT("Sparks_Lights")), FName(TEXT("Reflaction")), FName(TEXT("Wave_Burst"))})
@@ -162,7 +170,7 @@ void Wrap(UStaticMeshComponent& Car, UNiagaraComponent* Smoke, const FFlames& Fl
     {
         const double EndSign = I == 0 ? 0. : (I == 1 ? -1. : 1.);
         const FVector Anchor(.62 * EndSign, .31 * EndSign, I ? -.10 : .30);
-        Bind(Flames[I].Get(), Skin(Anchor), FireSize*(PLATFORM_ANDROID?1.16:1.), bShow && Distance > 88.);
+        Bind(Flames[I].Get(), Skin(Anchor), FireSize*(WITH_JX_PICO_ROOM_SCENE?.86:(PLATFORM_ANDROID?1.16:1.)), bShow && Distance > 88.);
     }
 
     // Keep all ten gallery emitters together. Reduce angular coverage only at the guard.
@@ -192,6 +200,14 @@ UStaticMeshComponent* NewCar(AActor& Owner, FCarSlot& Slot, const FTransform& At
     Car->SetCastShadow(false);
     Car->SetLightingChannels(true, true, false);
     Car->SetStaticMesh(Source->GetStaticMesh());
+#if WITH_JX_PICO_ROOM_SCENE
+    // Keep the source mesh bounds, collision path, flame and animation anchors.
+    if (Car->GetStaticMesh() && Car->GetStaticMesh()->GetNumLODs()>1)
+    {
+        Car->bOverrideMinLOD=true;
+        Car->MinLOD=1;
+    }
+#endif
     for (int32 I = 0; I < Source->GetNumMaterials(); ++I)
         Car->SetMaterial(I, Source->GetMaterial(I));
     Car->SetAbsolute(true, true, true);
@@ -298,7 +314,11 @@ void FJXCityCarFleet::Reserve(AActor& Owner, FCast& Cast, const FTransform& Body
             Cast.ArmReady = FMath::Max(Cast.ArmReady, Earlier.Fire + (JXCarThrow::End - JXCarThrow::Release) - .07);
     Cast.Target = Target;
     Cast.Hover = Slot.Hover;
-    Cast.Smoke = JXCarThrow::CreateFX(Owner, *Slot.Car.Get(), SmokeSystem.Get());
+    // The red system already marks the car. Keep smoke as fallback if fire is unavailable.
+#if WITH_JX_PICO_ROOM_SCENE
+    if (!FireSystem.IsValid())
+#endif
+        Cast.Smoke = JXCarThrow::CreateFX(Owner, *Slot.Car.Get(), SmokeSystem.Get());
     JXCarThrow::CreateFlames(Cast.Flames, Owner, *Slot.Car.Get(), FireSystem.Get());
     UE_LOG(LogTemp, Display, TEXT("JX_THROW mark cue=%d slot=%d left=%d fire=%.3f center=%s"), Cast.Cue, Cast.Slot,
         Cast.bLeft, Cast.Fire, *Cast.Hover.GetLocation().ToCompactString());
@@ -358,6 +378,15 @@ void FJXCityCarFleet::Refill(AActor& Owner, FSlot& Slot, double Time)
     const double T = (Time - Slot.RefillAt) / Slot.RiseSeconds;
     FTransform Pose;
     Pose.Blend(Slot.Rise, Slot.Hover, FMath::SmoothStep(0., 1., T));
+#if WITH_JX_PICO_ROOM_SCENE
+    // Avoid submitting replacements entirely below the tracked floor. Mark/
+    // Launch uses only fully refilled slots and therefore always gets a visible car.
+    const UStaticMesh* Model=Slot.Car->GetStaticMesh();
+    const double Top=Pose.GetLocation().Z+(Model ? Model->GetBounds().SphereRadius*Pose.GetScale3D().GetAbsMax() : 0.);
+    const bool bVisible=T>=1. || Top>=-40.;
+    if (Slot.Car->IsVisible()!=bVisible) Slot.Car->SetVisibility(bVisible,false);
+    if (!bVisible) return;
+#endif
     JXCarThrow::Place(*Slot.Car.Get(), Pose);
     if (T >= 1.) Slot.RefillAt = -1.;
 }
@@ -373,6 +402,9 @@ void FJXCityCarFleet::Drop(AActor& Owner, double Age)
             if (!Slot.Car.IsValid() && !Slot.bRetired && Slot.Source.IsValid())
                 NewCar(Owner, Slot, JXCarThrow::Center(*Slot.Source.Get()));
             if (!Slot.Car.IsValid()) continue;
+#if WITH_JX_PICO_ROOM_SCENE
+            if(!Slot.Car->IsVisible()) Slot.Car->SetVisibility(true,false);
+#endif
             Slot.Hover = JXCarThrow::Center(*Slot.Car.Get());
             const double GroundZ = Slot.Ground.GetLocation().Z -
                 Slot.Car->GetStaticMesh()->GetBounds().BoxExtent.Z * Slot.Ground.GetScale3D().Z;

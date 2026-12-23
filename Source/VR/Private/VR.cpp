@@ -97,7 +97,7 @@ void PrepareMobileAsset(UObject* Asset)
     if(UTexture2D* T=Cast<UTexture2D>(Asset))
     {
         const FString Path=T->GetPathName();
-        // Only scenery. Exclude character, combat, UI and shared effects textures.
+        // Cap scenery and selected props, leaving player effects and UI alone.
         const bool bBuilding=Path.StartsWith(TEXT("/Game/Model/Blender/Building/"));
         const bool bProp=Path.StartsWith(TEXT("/Game/VehicleVarietyVol2/")) ||
             Path.StartsWith(TEXT("/Game/BetweenWorlds/Art/AstralOculus/T_AstralOculus_")) ||
@@ -129,6 +129,23 @@ void PrepareMobileAsset(UObject* Asset)
     UMaterial* Mat=Cast<UMaterial>(Asset);
     if(!Mat)return;
     const FString Path=Mat->GetPathName();
+    // Keep the original pigments, lightmaps, emissive details and silhouettes.
+    // Omit specular and directional lightmap work on opaque architecture only.
+    const bool bArchitecture=Path.StartsWith(TEXT("/Game/Model/Blender/Building/")) ||
+        Path.StartsWith(TEXT("/Game/Model/Blender/S1/")) ||
+        Path.StartsWith(TEXT("/Game/Model/Blender/S2/")) ||
+        Path.StartsWith(TEXT("/Game/Model/Blender/S6/")) ||
+        Path.StartsWith(TEXT("/Game/BetweenWorlds/WyrScene/BrutalistLevelscapes/"));
+    if (bArchitecture && Mat->GetBlendMode()==BLEND_Opaque &&
+        Mat->GetShadingModels().HasShadingModel(MSM_DefaultLit) &&
+        (!Mat->bFullyRough || Mat->bUseLightmapDirectionality))
+    {
+        Mat->bFullyRough=true;
+        Mat->bUseLightmapDirectionality=false;
+        Mat->StateId.D^=0x43544238;
+        Mat->UpdateCachedExpressionData();
+        UE_LOG(LogTemp,Display,TEXT("JX_ARENA matte architecture %s"),*Path);
+    }
     // The mobile sublevel is cooked separately from the source material
     // packages. Request the matching shader permutations before either loads.
     if (Path.StartsWith(TEXT("/Game/Model/Blender/Building/")) ||

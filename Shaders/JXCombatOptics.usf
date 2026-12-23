@@ -19,6 +19,10 @@ float4 ReadEyePS(float4 Pos:SV_POSITION):SV_Target0
 Texture2D SceneEye;
 SamplerState SceneEyeSampler;
 Texture2D WaterFilm;
+#if JX_OPTICS_MODE == 5
+Texture2DArray WaterEye;
+uint WaterSlice;
+#endif
 float2 FilmInvExtent;
 uint LocalMask;
 float4x4 EyeRotation;
@@ -31,7 +35,11 @@ float4 LensData[56];
 float3 SampleEye(float2 uv)
 {
     float2 pixel=ViewBounds.xy+clamp(uv*ViewBounds.zw,.5,ViewBounds.zw-.5);
+#if JX_OPTICS_MODE == 5
+    return WaterEye.SampleLevel(SceneEyeSampler,float3(pixel*TexelSize,WaterSlice),0).rgb;
+#else
     return SceneEye.SampleLevel(SceneEyeSampler,pixel*TexelSize,0).rgb;
+#endif
 }
 
 // Optical functions below are adapted from the three desktop material custom expressions.
@@ -88,7 +96,7 @@ float3 Dome(float3 Base,float2 pixelUV,int i0)
     float t=FlowSpeed*GuardState.w;
     float az=atan2(n.z,n.y);
     float flow=noise.field(n*3.1+float3(.11*t,-.17*t,.14*t));
-    float detail=noise.field(n*10.7+float3(-.13*t,.21*t,.06*t));
+    float detail=noise.value(n.yz*10.7+float2(-.13*t,.21*t)+.31*n.x);
     // Long translucent folds skim the periphery. The open centre transmits the target.
     float periphery=pow(saturate(1.-n.x),.76);
     float foldPhase=9.*n.x+4.2*flow+.73*sin(3.*az+.65*t)-.62*t;
@@ -120,6 +128,8 @@ float3 Dome(float3 Base,float2 pixelUV,int i0)
         float radius=max(.05,HitRadius)*(.053+.97*travel);
         float gap=theta-radius*(1.+.12*lobes);
         float thickness=.017+.022*sin(3.14159*age)+.009*(1.+lobes);
+        // Outside the moving ring only a negligible exponential tail remains.
+        [branch] if(gap>max(.55,10.*thickness)) continue;
         float fold2=noise.field(n*8.+pole*5.+.6*age);
         float outer=exp(-abs(gap)/thickness);
         float wet=exp(-abs(gap+.092*radius+.026*sin(angle*2.+age*4.))/(thickness*2.0));
@@ -768,10 +778,22 @@ float4 FilmAt(float2 uv)
     return WaterSurface(normal,-ray,uv);
 }
 
+float FilmVisibility(float2 uv)
+{
+    return lerp(.38,.74,smoothstep(.14,.48,length(uv-.5)));
+}
+
 float4 CombatPS(float4 Pos:SV_POSITION):SV_Target0
 {
-#if JX_OPTICS_MODE == 3
+#if JX_OPTICS_MODE == 3 || JX_OPTICS_MODE == 5
     return FilmAt(Pos.xy*FilmInvExtent);
+#elif JX_OPTICS_MODE == 6
+    float2 uv=(Pos.xy-ViewBounds.xy)/ViewBounds.zw;
+    float4 wet=WaterFilm.SampleLevel(SceneEyeSampler,uv,0)*FilmVisibility(uv);
+    // Premultiplied light and transmittance. A little coverage makes bright
+    // glints visible even above a completely clear passthrough pixel.
+    wet.a=saturate(max(wet.a,.68*max(wet.r,max(wet.g,wet.b))));
+    return wet;
 #else
     float2 uv=(Pos.xy-ViewBounds.xy)/ViewBounds.zw;
     float4 initial=SceneEye.Load(int3(int2(Pos.xy),0));
@@ -788,7 +810,7 @@ float4 CombatPS(float4 Pos:SV_POSITION):SV_Target0
 #endif
         // Scale both components of the premultiplied film. Preserve the
         // peripheral crest and the separate geometric contact ripples.
-        float filmVisibility=lerp(.56,.84,smoothstep(.14,.48,length(uv-.5)));
+        float filmVisibility=FilmVisibility(uv);
         light=wet.rgb*filmVisibility;
         opacity=wet.a*filmVisibility;
         c=c*(1.-opacity)+light;
@@ -799,7 +821,7 @@ float4 CombatPS(float4 Pos:SV_POSITION):SV_Target0
     {
         float3 ray=EyeRay(uv);
         light=Storm(GuardNormal(ray),-ray,mul(float3(0,0,1),transpose((float3x3)EyeRotation)),LensData[54].x,LensData[54].w);
-        light*=2.8*lerp(.90,1.,smoothstep(.12,.41,length(uv-.5)));
+        light*=2.8*lerp(.70,.90,smoothstep(.12,.41,length(uv-.5)));
         c+=light;
     }
 #endif
@@ -812,7 +834,7 @@ float4 CombatPS(float4 Pos:SV_POSITION):SV_Target0
     [loop] for(int k=28;k<=36;k+=8)
         if(LensData[k].w>0) c=Impact(c,uv,k);
     [branch] if(LensData[0].z>0.)
-        c=lerp(c,Dome(c,uv,0),lerp(.88,1.,smoothstep(.12,.41,length(uv-.5))));
+        c=lerp(c,Dome(c,uv,0),lerp(.68,.90,smoothstep(.12,.41,length(uv-.5))));
 
 #endif
     // The XR target stores transmittance until OpenXR's inverted-alpha resolve.

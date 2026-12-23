@@ -178,6 +178,11 @@ void AJXWaterShield::PresentShield(FVector Eye,FRotator Look,bool bGuarding,floa
         return;
     }
     bRaised=bGuarding;
+#if WITH_JX_PICO_ROOM_SCENE
+    // Avoid moving two dormant procedural components with every head sample.
+    // A live contact still follows the player after the membrane subsides.
+    if(!bGuarding && Lift<=0.f && Mesh->Pending.IsEmpty() && IsHidden())return;
+#endif
     Place(Eye,Look);
     const float Dt=FMath::Max(0.f,DeltaSeconds);
     Lift=FMath::FInterpConstantTo(Lift,bRaised?1.f:0.f,Dt,bRaised?6.f:6.666667f);
@@ -205,7 +210,7 @@ void AJXWaterShield::PresentShield(FVector Eye,FRotator Look,bool bGuarding,floa
     ShellMID->SetVectorParameterValue(TEXT("ViewAxis"),FLinearColor(Gaze.X,Gaze.Y,Gaze.Z,0));
     ShellMID->SetScalarParameterValue(TEXT("GuardTime"),FilmTime);
     ShellMID->SetScalarParameterValue(TEXT("Deploy"),Lift);
-    ShellMID->SetScalarParameterValue(TEXT("FilmLight"),FilmStrength);
+    ShellMID->SetScalarParameterValue(TEXT("FilmLight"),FilmStrength*(WITH_JX_PICO_ROOM_SCENE ? .70f : 1.f));
 }
 
 void AJXWaterShield::ClearShield()
