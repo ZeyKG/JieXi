@@ -1,12 +1,20 @@
-# 界隙 · Between Worlds
+# [⬇ 下载《界隙》1.1 参赛版 APK](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.1/VRPico-Android-Shipping-arm64.apk)
 
-**[下载《界隙》1.0 正式 APK（727 MB）](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.0/VRPico-Android-Shipping-arm64.apk)**　·　[1.0 校验文件](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.0/SHA256SUMS.txt)
+**PICO Space Program · 沉浸式内容创作赛道**　｜　PICO 头显 · ARM64 · 715 MB · 免登录
 
-**[更新包 · 下载《界隙》1.1 签名 APK（715 MB）](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.1/VRPico-Android-Shipping-arm64.apk)**　·　[安装步骤、体验指引与模拟器排查](https://github.com/ZeyKG/JieXi-Download)　·　[SHA-256 校验文件](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.1/SHA256SUMS.txt)
+点击上方标题即可下载。安装这一个 APK 即可游玩，无需另下资源包。评审请使用顶部的 **1.1** 原包。
 
-1.1 安装包可免登录下载，游戏资源已内置。Vibe Lab 初次提交的 1.0 对应的[参赛源码快照](https://github.com/ZeyKG/JieXi/tree/31f650d4d8a82d14d8c482d2494696142829129d)保持不变。
+[查看 1.1 原始发布记录](https://github.com/ZeyKG/JieXi-Download/releases/tag/v1.1)　·　[下载 SHA-256 校验文件](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.1/SHA256SUMS.txt)
 
-【PICO Space Program 参赛作品】伸出手，顺时针转动眼前的黑洞。第一拳落下，房间的墙壁沿着裂纹碎开，脚下仍是熟悉的地板，墙外却悬着一座倒立的城市。
+原包于北京时间 2026 年 12 月 19 日 05:31:59 在 GitHub 公开。此页链接指向当时发布的同一文件。
+
+`SHA-256  4d51fda657bc9d8a21684898e3497e3c1575c99611fd9372f31ae447af7ad183`
+
+[安装步骤与操作说明](https://github.com/ZeyKG/JieXi-Download#安装与启动)
+
+## 界隙 · Between Worlds
+
+伸出手，顺时针转动眼前的黑洞。第一拳落下，房间的墙壁沿着裂纹碎开，脚下仍是熟悉的地板，墙外却悬着一座倒立的城市。
 
 《界隙》是一款用双手游玩的 MR 音乐战斗游戏。看准内外圈重合的瞬间，挥拳、双拳重击，或抬起双手挡住迎面而来的攻击。连续打出 PERFECT，让连击数字随节奏绽开色散。
 
@@ -44,4 +52,8 @@
 
 ## 创作过程与状态
 
-创作者负责玩法、美术方向、曲目安排、逐拍调整和头显体验反馈。OpenAI Codex 辅助 C++ 开发、移植、自动测试和性能分析。PICO CLI 用于模拟器及发布准备。源码仓库保持私有。1.1 安装包可公开下载，Vibe Lab 审核结果以平台为准。
+创作者负责玩法、美术方向、曲目安排、逐拍调整和头显体验反馈。OpenAI Codex 辅助 C++ 开发、移植、自动测试和性能分析。PICO CLI 用于模拟器及发布准备。1.1 安装包可公开下载，Vibe Lab 审核结果以平台为准。
+
+---
+
+[1.0 历史版本](https://github.com/ZeyKG/JieXi-Download/releases/tag/v1.0)　·　[1.0 APK](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.0/VRPico-Android-Shipping-arm64.apk)　·　[校验文件](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.0/SHA256SUMS.txt)　已安装 1.1 的设备可能限制降级，请保留存档。
