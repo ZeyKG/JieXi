@@ -1,0 +1,45 @@
+#include "/Engine/Private/Common.ush"
+
+float4x4 ClipToAperture;
+float2 ViewMin;
+float2 InvViewSize;
+float ProjectionSignY;
+
+#if JX_DEPTH_SOURCE == 1
+Texture2D SceneDepth2D;
+#elif JX_DEPTH_SOURCE == 2
+Texture2DArray SceneDepthArray;
+uint DepthSlice;
+#endif
+
+float4 MainPS(float4 Position : SV_POSITION) : SV_Target0
+{
+    float2 UV = (Position.xy - ViewMin) * InvViewSize;
+    float2 Clip = (UV * 2.0 - 1.0) * float2(1.0, -ProjectionSignY);
+
+    // Clip Z 0 and 1 bound the visible ray in Unreal's reversed-Z projection.
+    // Solve in homogeneous coordinates so infinite far planes remain valid.
+    float4 FarPoint = mul(float4(Clip, 0.0, 1.0), ClipToAperture);
+    float4 NearPoint = mul(float4(Clip, 1.0, 1.0), ClipToAperture);
+    float Delta = FarPoint.z - NearPoint.z;
+    float KeepScene = 1.0;
+    if (abs(Delta) > 1e-6)
+    {
+        float DeviceZ = FarPoint.z / Delta;
+        float4 Hit = lerp(FarPoint, NearPoint, DeviceZ);
+        if (DeviceZ > 0.0 && DeviceZ < 1.0 && Hit.w > 0.0 && dot(Hit.xy, Hit.xy) <= Hit.w * Hit.w)
+        {
+            float SceneZ = 0.0;
+#if JX_DEPTH_SOURCE == 1
+            SceneZ = SceneDepth2D.Load(int3(Position.xy, 0)).r;
+#elif JX_DEPTH_SOURCE == 2
+            SceneZ = SceneDepthArray.Load(int4(Position.xy, DepthSlice, 0)).r;
+#endif
+            KeepScene = SceneZ > DeviceZ + 0.0002 ? 1.0 : 0.0;
+        }
+    }
+
+    // Source alpha both selects virtual visibility and scales destination RGB.
+    // A transparent pixel must be black in the premultiplied composition layer.
+    return float4(0.0, 0.0, 0.0, KeepScene);
+}

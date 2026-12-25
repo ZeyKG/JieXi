@@ -1,0 +1,882 @@
+#include "/Engine/Private/Common.ush"
+
+// The compositor owns the real room. Sample the game's eye only, never camera frames.
+#if JX_ARRAY
+Texture2DArray InputEyes;
+uint SliceIndex;
+#else
+Texture2D InputEye;
+#endif
+float4 ReadEyePS(float4 Pos:SV_POSITION):SV_Target0
+{
+#if JX_ARRAY
+    return InputEyes.Load(int4(int2(Pos.xy),SliceIndex,0));
+#else
+    return InputEye.Load(int3(int2(Pos.xy),0));
+#endif
+}
+
+Texture2D SceneEye;
+SamplerState SceneEyeSampler;
+Texture2D WaterFilm;
+#if JX_OPTICS_MODE == 5
+Texture2DArray WaterEye;
+uint WaterSlice;
+#endif
+float2 FilmInvExtent;
+uint LocalMask;
+uint4 LocalBins[4];
+float4x4 EyeRotation;
+float4x4 EyeProjection;
+float3 CameraCm;
+float4 ViewBounds;
+float2 TexelSize;
+float4 LensData[56];
+
+float3 SampleEye(float2 uv)
+{
+    float2 pixel=ViewBounds.xy+clamp(uv*ViewBounds.zw,.5,ViewBounds.zw-.5);
+#if JX_OPTICS_MODE == 5
+    return WaterEye.SampleLevel(SceneEyeSampler,float3(pixel*TexelSize,WaterSlice),0).rgb;
+#else
+    return SceneEye.SampleLevel(SceneEyeSampler,pixel*TexelSize,0).rgb;
+#endif
+}
+
+// Optical functions below are adapted from the three desktop material custom expressions.
+// All positions are relative to the current eye, including the off-centre XR frustum.
+// The resolved forward LDR target has no reliable depth attachment after MSAA.
+
+
+// M_VoidShield
+struct DomeNoise
+{
+    float hash(float2 p) { return frac(sin(dot(p,float2(127.1,311.7)))*43758.5453); }
+    float value(float2 p)
+    {
+        float2 c=floor(p), f=frac(p);
+        f=f*f*(3.-2.*f);
+        return lerp(lerp(hash(c),hash(c+float2(1,0)),f.x),
+                    lerp(hash(c+float2(0,1)),hash(c+1.),f.x),f.y);
+    }
+    float field(float3 p)
+    {
+        return .55*value(p.yz+.31*p.x)+.30*value(p.xy-.42*p.z+2.7)+.15*value(p.zx+1.8);
+    }
+};
+float3 Dome(float3 Base,float2 pixelUV,int i0)
+{
+    const float Depth=1.e7;
+    float4 GuardState=LensData[0];
+    float3 RelativeCentre=LensData[1].xyz-CameraCm, AxisY=LensData[2].xyz, AxisZ=LensData[3].xyz;
+    float DomeDepth=LensData[1].w, ReleasePhase=LensData[2].w, InteriorOptics=LensData[3].w;
+    float3 Tint=LensData[4].rgb, Contact=LensData[5].xyz, PreviousContact=LensData[6].xyz, OlderContact=LensData[7].xyz;
+    float FlowSpeed=LensData[4].w, HitDuration=LensData[5].w, HitRadius=LensData[6].w, HitGlow=LensData[7].w;
+    float Refraction=LensData[8].x, Dispersion=LensData[8].y, Glow=LensData[8].z, DustGlow=LensData[8].w;
+    float BurstGlow=LensData[9].x, BurstLineOpacity=LensData[9].y, BurstReach=LensData[9].z;
+    
+    DomeNoise noise;
+    if(GuardState.z<=0.) return Base.rgb;
+    float2 uv=pixelUV;
+    float2 proj=float2(EyeProjection[0][0],EyeProjection[1][1]);
+    float3 ray=float3(((uv-.5)*float2(2,-2)-EyeProjection[2].xy)/proj,1.);
+    float3 centre=mul(float4(RelativeCentre,0),EyeRotation).xyz;
+    float3 right=mul(float4(AxisY,0),EyeRotation).xyz;
+    float3 up=mul(float4(AxisZ,0),EyeRotation).xyz;
+    float3 forward=normalize(cross(right,up));
+    float3 radii=float3(DomeDepth,GuardState.xy);
+    float3 origin=-float3(dot(centre,forward),dot(centre,right),dot(centre,up))/radii;
+    float3 dir=float3(dot(ray,forward),dot(ray,right),dot(ray,up))/radii;
+    float a=dot(dir,dir), b=dot(origin,dir), det=b*b-a*(dot(origin,origin)-1.);
+    if(det<=0.) return Base.rgb;
+    float z=(-b+sqrt(det))/a;
+    float3 n=normalize(origin+z*dir);
+    if(z<=0. || n.x<0. || Depth<z-1.) return Base.rgb;
+    float lift=smoothstep(0.,1.,GuardState.z);
+    float release=saturate(abs(ReleasePhase));
+    float t=FlowSpeed*GuardState.w;
+    float flow=noise.field(n*3.1+float3(.11*t,-.17*t,.14*t));
+    float periphery=pow(saturate(1.-n.x),.76);
+    float intact=smoothstep(-.22,.22,length(n.yz)-lerp(-.30,1.38,release)+.20*(flow-.5));
+    float cover=lift*intact*smoothstep(-1.,2.,Depth-z);
+    // Mist has its own release envelope, even in the open centre of the shield.
+    float drift=0.;
+    [branch] if(ReleasePhase>0.){
+        float3 source=n/max(.7,lerp(.82,clamp(BurstReach,1.,1.6),release));
+        drift=smoothstep(.54,.76,noise.field(6.*source+float3(0,.15*t,0)))*
+              smoothstep(0.,.18,release)*(1.-smoothstep(.36,1.,release))*periphery;
+    }
+    [branch] if(cover==0.)
+        return Base.rgb+lift*Tint*BurstGlow*drift*(.085+.035*BurstLineOpacity*DustGlow);
+    // Long translucent folds skim the periphery. The open centre transmits the target.
+    float az=atan2(n.z,n.y);
+    float detail=noise.value(n.yz*10.7+float2(-.13*t,.21*t)+.31*n.x);
+    float foldPhase=9.*n.x+4.2*flow+.73*sin(3.*az+.65*t)-.62*t;
+    float fold=exp(-abs(sin(foldPhase))*9.)*(.28+.72*smoothstep(.36,.70,detail));
+    float silhouette=pow(saturate(1.-n.x),3.);
+    float glass=Glow*(.010+.084*periphery+.33*periphery*fold+.35*silhouette);
+    float optics=lerp(saturate(InteriorOptics),1.,periphery);
+    float2 tangent=float2(n.y,-n.z);
+    float2 bend=tangent*Refraction*optics*(.0014+.0045*fold)*periphery;
+    float2 split=tangent*Dispersion*.0009*fold*periphery;
+    float3 hits[3]={Contact,PreviousContact,OlderContact};
+    float3 impactLight=0.;
+    [unroll] for(int i=0;i<3;i++){
+        float age=hits[i].z/max(.15,HitDuration);
+        [branch] if(age>=1.) continue;
+        float2 h=hits[i].xy;
+        float3 pole=normalize(float3(sqrt(saturate(1.-dot(h,h))),h));
+        float theta=atan2(length(cross(n,pole)),dot(n,pole));
+        float travel=1.-pow(1.-age,1.7);
+        float radius=max(.05,HitRadius)*(.053+.97*travel);
+        // |lobes| <= 1.17, so the radius factor is at most 1.1404 and
+        // 10*thickness <= .5853. Round both bounds outwards and keep the
+        // exact gap test below. Clamp only the bound for pre-hit ages.
+        [branch] if(theta>1.15*max(0.,radius)+.60) continue;
+        float3 axisY=normalize(float3(-pole.y,pole.x,0.)+float3(.00001,0,0));
+        float3 axisZ=cross(pole,axisY);
+        float2 local=float2(dot(n,axisY),dot(n,axisZ));
+        float angle=atan2(local.y,local.x+.000001);
+        float2 circle=float2(cos(angle),sin(angle));
+        float lobes=.60*sin(3.*angle+1.8*pole.y+.65*age)+.32*sin(5.*angle-3.*pole.z-.9*age)
+                    +.50*(noise.value(2.8*circle+h*4.+.45*age)-.5);
+        float gap=theta-radius*(1.+.12*lobes);
+        float thickness=.017+.022*sin(3.14159*age)+.009*(1.+lobes);
+        // Outside the moving ring only a negligible exponential tail remains.
+        [branch] if(gap>max(.55,10.*thickness)) continue;
+        float fold2=noise.field(n*8.+pole*5.+.6*age);
+        float outer=exp(-abs(gap)/thickness);
+        float wet=exp(-abs(gap+.092*radius+.026*sin(angle*2.+age*4.))/(thickness*2.0));
+        float inner=exp(-abs(gap+.24*radius+.060*lobes+.035*(fold2-.5))/(thickness*1.15));
+        float core=exp(-pow(theta/(.085+.13*age),2.))*(1.-smoothstep(.07,.40,age));
+        float face=(1.-smoothstep(-.025,.04,gap))*smoothstep(.04,.22,age)*(1.-smoothstep(.28,.68,age));
+        float fade=1.-smoothstep(.38,1.,age);
+        float3 pearl=lerp(Tint,float3(1.,.98,.90),.68);
+        float glancing=.26+.74*smoothstep(-.55,.8,cos(angle-1.1)+.7*sin(3.*angle+fold2*4.));
+        float veins=exp(-abs(sin(theta*16.+6.*fold2+2.*lobes))*5.);
+        // A moving reflection inside the raised membrane gives the fold volume before it opens.
+        float2 bowl=local/max(.06,sin(radius))*(1.-.105*lobes);
+        float3 filmNormal=normalize(float3(bowl+.16*(fold2-.5),sqrt(saturate(1.-dot(bowl,bowl)))+.015));
+        float pearlFold=pow(saturate(dot(filmNormal,normalize(float3(-.36,.52,.76)))),11.);
+        impactLight+=HitGlow*fade*(pearl*(3.5*core+1.20*outer*glancing)
+                      +Tint*(.51*wet+.36*inner*glancing+face*(.12+.32*veins)*fold2)
+                      +pearl*.91*face*pearlFold);
+        float3 delta=n-pole;
+        float2 normalUV=(delta.x*forward.xy+delta.y*right.xy+delta.z*up.xy)*float2(1,-1);
+        normalUV/=max(.07,length(normalUV));
+        bend+=Refraction*normalUV*fade*(.010*outer-.006*wet+.0025*inner);
+        split+=Dispersion*normalUV*fade*(.0018*outer+.00085*inner);
+    }
+    float2 warped=uv+cover*bend;
+    float2 rgbOffset=cover*split;
+    float3 scene=Base.rgb;
+    if(dot(abs(warped-uv)+abs(rgbOffset),float2(1,1))>.000001){
+        float2 ur=warped+rgbOffset;
+        float2 ug=warped;
+        float2 ub=warped-rgbOffset;
+        scene=float3(SampleEye(ur).r,SampleEye(ug).g,SampleEye(ub).b);
+    }
+    return scene*(1.-cover*(.014+.038*periphery))+cover*(Tint*glass+impactLight)
+           +lift*Tint*BurstGlow*drift*(.085+.035*BurstLineOpacity*DustGlow);
+}
+
+// M_FistAir
+// Project the fist and three actual world-space hand-history positions for this camera.
+struct FistField
+{
+    float3 project(float3 p){
+        float3 v=mul(float4(p,0),EyeRotation).xyz;
+        float4 clip=mul(float4(v,1),EyeProjection);
+        return float3(clip.xy/max(clip.w,.01)*float2(.5,-.5)+.5,v.z);
+    }
+    float segment(float2 p,float2 a,float2 b){
+        float2 d=b-a;
+        return length(p-a-d*saturate(dot(p-a,d)/max(.00001,dot(d,d))));
+    }
+    float noise(float2 p){
+        float2 i=floor(p), f=frac(p); f=f*f*(3-2*f);
+        float4 n=frac(sin(float4(0,17.1,39.4,56.5)+dot(i,float2(17.1,39.4)))*42759.8);
+        return lerp(lerp(n.x,n.y,f.x),lerp(n.z,n.w,f.x),f.y);
+    }
+};
+float3 Flight(float3 Base,float2 pixelUV,int i0)
+{
+    const float Depth=1.e7;
+    float3 Source=LensData[i0].xyz-CameraCm, WakeA=LensData[i0+1].xyz-CameraCm;
+    float3 WakeB=LensData[i0+2].xyz-CameraCm, WakeC=LensData[i0+3].xyz-CameraCm;
+    float VortexRadiusScale=LensData[i0].w, SpinRate=LensData[i0+1].w;
+    float VaporDensity=LensData[i0+2].w, OrbitHighlights=LensData[i0+3].w, EyeIntensity=LensData[i0+6].w;
+    float3 State=LensData[i0+4].xyz, Optical=LensData[i0+5].xyz, WarmTint=LensData[i0+6].rgb;
+    float3 Envelope=LensData[i0+7].xyz;
+    
+    FistField f;
+    float3 c=f.project(Source);
+    if(c.z<1 || State.x<.01) return Base.rgb;
+    float size=State.x*(State.z>.5?clamp(VortexRadiusScale,.4,5):1);
+    float2 scale=max(float2(.00001,.00001),abs(float2(EyeProjection[0][0],EyeProjection[1][1]))*size/(2*c.z));
+    float2 uv=pixelUV, p=(uv-c.xy)/scale;
+    float r=length(p);
+    float2 dir=p/max(.0001,r);
+    float clock=Optical.z, charge=State.y, flight=State.z;
+    // The jab stop has a separate world anchor. Its wave bends the background and dissipates
+    // before the much slower hand recharge becomes visible.
+    if(Envelope.y>.5) {
+        if(r>1.22) return Base.rgb;
+        float t=Envelope.z;
+        float crest=r+.025*sin(4*atan2(p.y,p.x)+3*t);
+        float pressure=exp(-95*(crest-.82)*(crest-.82))*sin(18*(crest-.70));
+        float visibility=smoothstep(c.z-State.x*.58,c.z-.15*State.x,Depth);
+        float pulse=(1-smoothstep(.16,1,t))*visibility;
+        float2 shift=scale*dir*pressure*pulse;
+        float2 k=shift*.087*Optical.x, edge=shift*.006*Optical.y;
+        float2 uR=uv+k+edge;
+        float2 uG=uv+k;
+        float2 uB=uv+k-edge;
+        return float3(SampleEye(uR).r,SampleEye(uG).g,SampleEye(uB).b);
+    }
+    if(Envelope.x<.001) return Base.rgb;
+    if(flight>.5) {
+        if(r>1.64) return Base.rgb;
+        // Integrate three depth slices of a shallow vortex around its actual travel axis.
+        float3 vdir=mul(float4(Source-WakeC,0),EyeRotation).xyz;
+        float3 axis=dot(vdir,vdir)>.00001?normalize(vdir):float3(0,0,1);
+        float3 up=mul(float4(0,0,1,0),EyeRotation).xyz;
+        if(abs(dot(up,axis))>.96) up=mul(float4(0,1,0,0),EyeRotation).xyz;
+        float3 side=normalize(cross(up,axis)), top=cross(axis,side);
+        float spin=clock*SpinRate*6.2831853;
+        float sn,cs; sincos(spin,sn,cs);
+        float density=0, crest=0;
+        [unroll] for(int j=-1;j<=1;++j) {
+            float3 q=float3(p.x,-p.y,float(j)*.29);
+            float axial=dot(q,axis);
+            float2 disk=float2(dot(q,side),dot(q,top));
+            float2 spun=float2(cs*disk.x-sn*disk.y,sn*disk.x+cs*disk.y);
+            float v=f.noise(spun*3.4+float2(2*axial,.26*clock));
+            float grain=f.noise(spun*10.2+float2(axial,4.7));
+            float rho=length(disk);
+            float a=atan2(spun.y,spun.x)+4.65*rho+.94*axial+.72*(v-.5);
+            float band=smoothstep(.15,.44,rho)*(1-smoothstep(.77+.15*v,1.23,rho));
+            float arm=exp(-5.6*(1-cos(a)))+.80*exp(-4.4*(1-cos(a-2.62)));
+            arm+=.40*exp(-7.5*(1-cos(a+1.62)))*(1-smoothstep(.64,.92,rho));
+            float weight=exp(-5.8*axial*axial)/2.25;
+            density+=weight*band*arm*(.27+.73*v)*(.68+.32*grain);
+            crest+=weight*band*exp(-15*(1-cos(a+.13)))*(.35+.65*grain);
+        }
+        // The launch flash falls away as the traveling wave opens to its full radius.
+        float opened=saturate(State.x/(16*(.65+.35*charge)));
+        float flash=1-smoothstep(.48,.96,opened);
+        float2 up2=top.xy*float2(1,-1);
+        up2=dot(up2,up2)>.0001?normalize(up2):float2(0,-1);
+        float2 right2=float2(-up2.y,up2.x);
+        float2 xy=float2(dot(p,right2),dot(p,up2));
+        // A tumbling, wrinkled shell exposes bright faces, then thin crescents.
+        float ts,tc; sincos(spin*.84+.66,ts,tc);
+        float2 spunEye=float2(tc*xy.x-ts*xy.y,ts*xy.x+tc*xy.y);
+        float theta=atan2(spunEye.y,spunEye.x);
+        float extent=.246+.035*flash+.032*sin(theta*3+.45)+.016*sin(theta*5+spin*.41);
+        float er=r/max(.05,extent);
+        float surface=1-smoothstep(.79,1.12,er);
+        float3 normal=normalize(float3(spunEye/max(.05,extent),sqrt(saturate(1-er*er))+.03));
+        float ysin,ycos; sincos(spin*1.48,ysin,ycos);
+        float3 folded=float3(ycos*normal.x+ysin*normal.z,normal.y,-ysin*normal.x+ycos*normal.z);
+        float folds=f.noise(folded.xy*3.1+folded.z*1.7)+.31*f.noise(folded.yz*7.2);
+        float seam=exp(-7*abs(folds-.67));
+        float facet=smoothstep(.40,.88,folds);
+        float rim=exp(-19*(er-.79)*(er-.79))*(.25+.75*smoothstep(-.5,.8,folded.y));
+        float hot=surface*(.13+1.76*facet+1.06*seam)+.69*rim;
+        float halo=exp(-8*r*r)*(.36+.20*flash)+exp(-2.8*r*r)*.062;
+        // Four bright fragments travel around a nearly edge-on equatorial orbit.
+        // Include projection parallax so they stay around the wave when it is off-centre.
+        float3 viewCenter=mul(float4(Source,0),EyeRotation).xyz;
+        float3 slopes=float3(viewCenter.xy/max(1,viewCenter.z),1);
+        float glints=0, mist=0;
+        [unroll] for(int i=0;i<4;++i) {
+            float phase=spin*.81+float(i)*1.5708+.23*sin(float(i)*2.9);
+            float s,h; sincos(phase,s,h);
+            float3 k=(side*h+axis*s)*(.85+.11*sin(i*3.4+1)) + top*(.065*s+.029*sin(phase*2+i));
+            float2 center=(k.xy-slopes.xy*k.z)*float2(1,-1)/max(.4,1+size*k.z/max(1,c.z));
+            float2 delta=p-center;
+            float2 sliver=float2(dot(delta,right2),dot(delta,up2));
+            sliver.x+=sliver.y*.24*sin(phase);
+            float2 uvk=sliver/float2(.046+.055*abs(s),.043+.020*abs(h));
+            float local=length(uvk);
+            float lip=exp(-8*(local-.77)*(local-.77));
+            float broken=.20+.8*smoothstep(-.5,.75,uvk.y+.63*sin(phase+i)+.38*uvk.x);
+            float facing=(.20+.80*pow(abs(h),2))*(.57+.43*smoothstep(-.7,.8,cos(phase*2+i)));
+            glints+=facing*(lip*broken*.70+exp(-1.7*local*local)*.72);
+            mist+=facing*exp(-.32*local*local);
+        }
+        float belt=exp(-2.4*xy.x*xy.x-abs(xy.y+.009*sin(xy.x*5+spin))/.025);
+        float aperture=1-smoothstep(1.32,1.63,r);
+        float vis=smoothstep(c.z-size*.55,c.z-size*.15,Depth)*(.65+.35*charge);
+        float smoke=density*max(0,VaporDensity);
+        float2 tangent=float2(-dir.y,dir.x);
+        float2 field=scale*(dir*(.14*smoke+.055*rim)+tangent*(.14*smoke+.055*crest)+right2*.020*glints)*vis;
+        float2 bend=Optical.x*field, edge=.093*Optical.y*field;
+        float2 uR=uv+bend+edge;
+        float2 uG=uv+bend;
+        float2 uB=uv+bend-edge;
+        float3 scene=float3(SampleEye(uR).r,SampleEye(uG).g,SampleEye(uB).b);
+        float scatter=saturate(vis*smoke*.52);
+        scene=lerp(scene,float3(.56,.55,.54),scatter);
+        float3 ivory=lerp(float3(1,.97,.91),WarmTint,.16);
+        float3 heated=lerp(float3(1,.82,.65),ivory,saturate(hot*.7));
+        float3 core=heated*hot*(1.15+1.35*flash)+float3(1,.86,.71)*halo;
+        float3 orbit=ivory*(glints*(.96+.85*flash)+mist*.09+belt*(.13+.12*flash));
+        float3 light=max(0,EyeIntensity)*core+max(0,OrbitHighlights)*orbit;
+        // Compress the light into the remaining display range for a soft photographic shoulder.
+        float3 emitted=1-exp(-1.32*light);
+        return scene+vis*aperture*(saturate(1-scene)*emitted+float3(.46,.47,.49)*crest*.39*max(0,VaporDensity));
+    }
+    float3 a=f.project(WakeA), b=f.project(WakeB), d=f.project(WakeC);
+    float2 pa=(a.xy-c.xy)/scale,pb=(b.xy-c.xy)/scale,pd=(d.xy-c.xy)/scale;
+    float trail=0;
+    if(min(min(a.z,b.z),d.z)>1) {
+        float h=min(f.segment(p,0,pa),min(f.segment(p,pa,pb),f.segment(p,pb,pd)));
+        trail=exp(-8*h*h)*saturate(length(pd)*2)*.72;
+    }
+    if(r>1.66 && trail<.003) return Base.rgb;
+    float ang=atan2(p.y,p.x);
+    float wobble=.067*sin(3*ang+clock*3.3)+.046*sin(5*ang-clock*4.6);
+    float n=f.noise(p*5+float2(clock,-clock*.5));
+    float radius=r+wobble+.065*(n-.5);
+    float visibility=smoothstep(c.z-State.x*.75,c.z-State.x*.38,Depth);
+    float shell=exp(-16*abs(radius-.80));
+    float core=exp(-7*r*r);
+    float inner=exp(-13*abs(radius-.44+.07*sin(ang*3-clock*6)));
+    float front=saturate((.34*core+.95*shell+.25*inner)*(1-smoothstep(1.1,1.5,r)));
+    float gain=(.40+.60*charge)*visibility*Envelope.x;
+    // A moving pocket of air bends visible background detail in two directions.
+    float2 flow=float2(f.noise(p*2.1+float2(-.95*clock,.61*clock)),
+                       f.noise(p*2.8+float2(.72*clock,5.8-.83*clock)))-.5;
+    float2 field=(dir*front*(.50+.64*n)+float2(-dir.y,dir.x)*.19*inner+
+                  flow*(1.35*trail+.22*core))*scale*gain;
+    float2 bend=field*lerp(.105,.305,flight)*Optical.x;
+    float2 split=field*lerp(.008,.034,flight)*Optical.y;
+    float2 red=uv+bend+split;
+    float2 green=uv+bend;
+    float2 blue=uv+bend-split;
+    float3 scene=float3(SampleEye(red).r,SampleEye(green).g,SampleEye(blue).b);
+    float key=pow(saturate(.5+.5*dot(dir,normalize(float2(-.4,-.9)))),7);
+    float streak=exp(-28*abs(radius-.72-.065*sin(3*ang-clock*3.1)));
+    float glints=key*streak*(.45+.55*n);
+    float wisps=exp(-6*abs(radius-.63))*(.25+.75*n)*(.20+.8*key);
+    float palmGlint=exp(-85*dot(p-float2(-.20,-.28),p-float2(-.20,-.28)));
+    float haze=exp(-2.5*r*r);
+    float3 light=WarmTint*(haze*.041+wisps*.23+core*.11+glints*.74)+
+                 float3(.9,.89,.82)*palmGlint*.63*(1-flight)+float3(.24,.38,.52)*shell*.065;
+    return scene+gain*light*lerp(.59,1,flight);
+    
+}
+
+// M_HissSpace
+// Screen-space reconstruction of one Hiss hit. The optical folds continue moving
+// after emission and sparks disappear. Positions are measured in projected burst radii.
+struct HissNoise
+{
+    float hash(float2 p) { float3 h=frac(float3(p.xyx)*.1031); h+=dot(h,h.yzx+33.33); return frac((h.x+h.y)*h.z); }
+    float value(float2 p) {
+        float2 c=floor(p), f=frac(p); f=f*f*(3-2*f);
+        return lerp(lerp(hash(c),hash(c+float2(1,0)),f.x),lerp(hash(c+float2(0,1)),hash(c+1),f.x),f.y);
+    }
+    float grain(float2 p) { return .62*value(p)+.27*value(2.19*p+11.2)+.11*value(4.81*p-3.7); }
+};
+float3 Impact(float3 Base,float2 pixelUV,int i0)
+{
+    const float Depth=1.e7;
+    float3 RelativeCenter=LensData[i0].xyz-CameraCm;
+    float Extent=LensData[i0].w, Phase=LensData[i0+1].w, LensScale=LensData[i0+2].w;
+    float3 Shape=LensData[i0+1].xyz, BeamSettings=LensData[i0+2].xyz;
+    float4 Orientation=LensData[i0+3];
+    float3 Hot=LensData[i0+4].rgb, Cold=LensData[i0+5].rgb;
+    float Warp=LensData[i0+6].x, Split=LensData[i0+6].y, Spectrum=LensData[i0+6].z, UpperHemisphere=LensData[i0+6].w;
+    
+    HissNoise noise;
+    float3 vc=mul(float4(RelativeCenter,0),EyeRotation).xyz;
+    if(vc.z<=1 || Phase<=0 || Phase>=1) return Base.rgb;
+    float4 clip=mul(float4(vc,1),EyeProjection);
+    float2 center=clip.xy/clip.w*float2(.5,-.5)+.5;
+    float2 scale=max(.00001,abs(float2(EyeProjection[0][0],EyeProjection[1][1]))*Extent/(2*clip.w));
+    float2 uv=pixelUV, q=(uv-center)/scale;
+    float r=length(q);
+    if(r>max(1.95,1.55*LensScale)) return Base.rgb;
+    float2 radial=q/max(.0001,r), perp=float2(-radial.y,radial.x);
+    float angle=atan2(q.y,q.x);
+    float phase=Phase;
+    float front=.06+.76*(1-exp(-27*phase))+.27*(1-exp(-4*phase));
+    float reach=front*max(.05,LensScale);
+    float l=r/reach;
+    float depthMask=smoothstep(vc.z-Extent,vc.z-.70*Extent,Depth);
+    if(depthMask<=0) return Base.rgb;
+    float flash=exp(-30*phase)*smoothstep(0,.008,phase);
+    float hot=exp(-11.8*phase)*smoothstep(0,.012,phase);
+    float glass=smoothstep(.012,.12,phase)*(1-smoothstep(.38,1,phase));
+    float2 field=0;
+    float3 glow=0;
+    float ambient=0, splitField=0,film=0;
+    float count=clamp(round(BeamSettings.x),1,80);
+    float reachMask=1-smoothstep(.6,1.21,l);
+    float grain=noise.grain(q*6.9+float2(phase*2.2,-phase*1.6));
+    float distNoise=grain-.5;
+    float wave=l+.085*sin(5*angle+phase*3)+.065*sin(3*angle+.6)+.05*distNoise;
+    float radialPull=(.31+.47*exp(-8*abs(wave-.54)))*exp(-1.8*l);
+    field=(radial*radialPull+perp*.026*sin(6*angle+5*l))*reach*reachMask*smoothstep(0,.075,l);
+    [loop] for(int i=0;i<(int)count;++i) {
+        float seed=i+Shape.y*.713;
+        float3 h=frac(sin(seed*float3(13.41,38.37,21.07)+float3(3.2,.3,.76))*4375.53);
+        float z=lerp(-1,0,UpperHemisphere)+(i+.5)/count*lerp(2,1,UpperHemisphere);
+        float phi=i*2.399963+Shape.y*.37+(h.x-.5)*.95;
+        float3 axis=float3(sqrt(saturate(1-z*z))*float2(cos(phi),sin(phi)),z);
+        axis+=2*cross(Orientation.xyz,cross(Orientation.xyz,axis)+Orientation.w*axis);
+        float3 av=mul(float4(axis,0),EyeRotation).xyz;
+        float3 tip=vc+av*Extent*front*(.51+.69*h.y);
+        if(tip.z<=1) continue;
+        float4 tipClip=mul(float4(tip,1),EyeProjection);
+        float2 endPoint=(tipClip.xy/tipClip.w*float2(.5,-.5)+.5-center)/scale;
+        float len=max(.001,length(endPoint)); float2 ray=endPoint/len, side=float2(-ray.y,ray.x);
+        float t=dot(q,ray)/len;
+        if(t<=0 || t>=1.12) continue;
+        float arch=sin(3.14159*saturate(t));
+        float width=max(.001,(.013+.105*arch)*(.40+1.22*h.z)*BeamSettings.y);
+        float curve=Shape.z*len*(h.x-.5)*(.38*t*t+arch*.09*sin(5*t+seed+phase*3));
+        float x=dot(q,side)-curve;
+        if(abs(x)>width*2.8+.04) continue;
+        float visible=smoothstep(lerp(vc.z,tip.z,saturate(t))-.18*Extent,lerp(vc.z,tip.z,saturate(t)),Depth);
+        float n=noise.grain(float2(7*t-3*phase, x*32+seed));
+        float v=(x+(n-.5)*width*(.88+.75*t))/width;
+        float edge=saturate(1-abs(v));
+        float membrane=exp(-1.65*v*v);
+        float spine=exp(-8*abs(v-.28*sin(8*t+.7*seed+2*phase)));
+        float roll=exp(-5*abs(v+.69-.23*sin(9*t+seed)));
+        float tipFade=1-smoothstep(.54,1.06,t+.25*(n-.5));
+        float weight=tipFade*visible;
+        float fissure=smoothstep(.22,.70,n+.18*sin(v*13+11*t+seed));
+        float vein=.24*membrane+.60*spine+.31*roll;
+        // Local shear draws nearby scene features into the creases. The sign changes across a fold.
+        field+=weight*(ray*(.34*membrane+.18*spine)+side*v*membrane*.33)*(.5+h.y)*reachMask;
+        splitField+=weight*(roll+.58*membrane);
+        float root=smoothstep(.018,.16,t);
+        float3 silver=lerp(float3(.89,.73,.72),float3(.48,.46,.57),t);
+        float3 rose=lerp(float3(.77,.04,.022),Hot,saturate(1.2*fissure+.15*spine));
+        float warm=hot*(.55+1.2*fissure)*vein;
+        float sheet=(.48*membrane+.35*spine+.17*roll)*(.27+.85*n)*(.87-.48*t);
+        float coolEdge=exp(-7*abs(v+.88))*root;
+        glow+=weight*(rose*warm*2.2+silver*sheet*exp(-4.25*phase)*(.2+.8*root)
+                    +Cold*coolEdge*.11*glass*Spectrum);
+        ambient+=weight*membrane*hot*.14;
+        film+=weight*vein*(.42+.8*n);
+    }
+    float optics=depthMask*(.43*hot+glass);
+    float2 bend=scale*field*Warp*optics;
+    float2 delta=scale*(radial+.18*perp*sin(angle*3))*reachMask*(.012+.083*min(1.5,splitField))*Split*Spectrum*optics;
+    float3 scene=Base.rgb;
+    if(Warp>0 || Split>0) {
+        float2 ur=uv+bend+delta;
+        float2 ug=uv+bend;
+        float2 ub=uv+bend-delta;
+        scene=float3(SampleEye(ur).r,SampleEye(ug).g,SampleEye(ub).b);
+    }
+    float core=r/max(.002,Shape.x);
+    float warmHaze=(.15+.85*grain)*exp(-3.6*r/max(.15,front))*hot;
+    float3 flare=lerp(Hot,float3(1,.95,.87),.70)*exp(-.60*core*core)*(5*flash+.65*hot);
+    flare+=float3(1,.19,.067)*(1.7*flash*exp(-5*r)+warmHaze*.89+ambient);
+    float shell=(1-smoothstep(.35,1.15,l))*smoothstep(0,.12,l);
+    float mist=glass*shell*depthMask*(.022+.07*saturate(film))*(.42+grain);
+    return lerp(scene,float3(.54,.46,.51),mist)+depthMask*BeamSettings.z*(glow+flare);
+}
+
+// The LDR translucency pass cannot fetch the background. Restore the missing
+// refraction at the actual tracked palms, T5.1 bolt, and FireFist emitters.
+// Native particle, mesh, ripple and glove layers remain the source of detail.
+float3 LocalGlass(float3 base,float3 src,float2 uv,int slot)
+{
+    float4 anchor=LensData[slot];
+    float2 scale=anchor.zw;
+    float2 q=(uv-anchor.xy)/scale;
+    float r2=dot(q,q);
+    [branch] if(r2>=1.35*1.35) return base;
+    float r=sqrt(r2);
+    DomeNoise n;
+    float t=LensData[55].x;
+    float soft=1.-smoothstep(.36,1.34,r);
+    float2 flow=float2(n.value(q*3.+float2(.2*t,1.6*t)),n.value(q*4.7-float2(.9*t,-1.3*t)))-.5;
+    // src is the unmodified eye texel already loaded by CombatPS.
+    float2 bend=0;
+    float3 emit=0;
+    float att=1;
+    if(slot<46)
+    {
+        float age=saturate(LensData[10][slot-44]/.46);
+        float alive=1.-smoothstep(.15,1.,age);
+        float f=n.value(q*4.3+flow*1.7+float2(.1,age*4.));
+        float2 curl=float2(-q.y,q.x);
+        float pressure=soft*alive;
+        float heatGain=LensData[55][2+slot-44];
+        bend=scale*pressure*heatGain*(q*.32+curl*(f-.47)*.55+flow*.37);
+        // Fire colour comes from the native particles. Keep only the heat ripple.
+        att=1.-pressure*.12;
+    }
+    else if(slot<48)
+    {
+        bend=(flow*.21+q*.18)*soft*scale;
+    }
+    else if(slot<52)
+    {
+        float fade=slot<50?1.:1.-smoothstep(.06,.42,LensData[10][slot-48]);
+        bend=scale*soft*fade*(q*.33+flow*.28);
+        float glint=smoothstep(.13,.49,flow.x+flow.y*.5);
+        emit=float3(.74,.90,1.)*soft*fade*(.055+.29*glint);
+    }
+    else
+    {
+        bool tide=LensData[55].y>1.5;
+        bool fire=LensData[55].y>.5 && !tide;
+        float w=smoothstep(.26,.67,r)*soft;
+        bend=scale*flow*w*(tide?.135:.067);
+        float spec=smoothstep(.16,.45,flow.x+flow.y*.45)*w;
+        emit=tide?float3(.73,.89,1.)*(spec*.28+w*.04):
+             fire?float3(.97,.13,.019)*spec*.15:float3(1.,.86,.54)*spec*.09;
+    }
+    return max(0.,base+SampleEye(uv+bend)*att-src+emit);
+}
+
+
+Texture2D Field;
+Texture2D SheenField;
+SamplerState FieldSampler;
+SamplerState SheenFieldSampler;
+
+float3 EyeRay(float2 uv)
+{
+    float2 coord=(uv-.5)*float2(2,-2)-EyeProjection[2].xy;
+    float3 ray=normalize(float3(coord/float2(EyeProjection[0][0],EyeProjection[1][1]),1));
+    return mul(ray,transpose((float3x3)EyeRotation));
+}
+
+float3 GuardNormal(float3 ray)
+{
+    float3 observer=(CameraCm-LensData[1].xyz)/max(LensData[1].w,1.);
+    float b=dot(observer,ray);
+    return normalize(observer+ray*(sqrt(max(0.,1.+b*b-dot(observer,observer)))-b));
+}
+
+// Use the same procedural interference as M_YS1_AstralMembrane. The native
+// shield still handles the three local discharges and electric contact waves.
+float3 Storm(float3 Dir,float3 ToEye,float3 forward,float Age,float Gain)
+{
+    // Quiet interference between contacts. Sample a 3D direction rather than
+// latitude/longitude so the film is continuous at the seam and both poles.
+float3 n = normalize(Dir);
+float p = dot(n,float3(4.3,2.6,3.8));
+float q = dot(n,float3(-4.3,6.2,2.9));
+float eddy = sin(p-.71*Age);
+float roll = sin(q+1.15*eddy+.52*Age);
+float fold = sin(dot(n,float3(13.2,7.8,-5.)) + roll + Age*.48);
+float sheet = dot(n,float3(2.4,-3.2,7.6)) + .74*roll + .41*eddy + .15*fold;
+float d = sin(sheet - Age*.72);
+float lobe = .5+.5*sin(1.55*p+.9*roll-Age*.6);
+float width = .053 + .043*lobe + .32*fwidth(d);
+float lip = exp2(-2.*d*d/(width*width));
+float fd = d+.17+.14*lobe+.06*roll;
+float thin = exp2(-2.*fd*fd/(width*width*.43));
+float veil = exp2(-8.*d*d);
+float3 c = float3(.032,.048,.075)*lip + float3(.018,.012,.046)*thin;
+c += float3(.005,.010,.030)*veil;
+float peripheral = 1.-.88*smoothstep(.81,.996,dot(-ToEye,forward));
+return Gain*peripheral*(float3(.002,.003,.009)+(.12+.88*lobe*lobe)*c);
+
+}
+
+// Original T5.1 guard field and sheen atlas. The mesh supplies the ripples.
+// Only the stereo pass has access to the resolved scene behind the veil.
+float4 WaterSurface(float3 n,float3 Eye,float2 screenUV)
+{
+    float3 Observer=CameraCm-LensData[1].xyz;
+    float Radius=LensData[1].w;
+    float GuardTime=LensData[11].y, Deploy=LensData[11].x, FilmLight=LensData[11].z;
+    float3 ViewAxis=LensData[2].xyz;
+    const float Contact=1., CanRead=1., Veins=1., Crest=1.;
+    // Water film seen from outside and from the player's position inside.
+// The equator and running veins lie on the sphere, not in screen coordinates.
+
+float3 eye=normalize(Eye);
+float inside=1.-step(Radius,length(Observer));
+float t=GuardTime;
+float2 uv=float2(n.x*.817+n.y*.273+n.z*.422,n.y*.694-n.z*.626-n.x*.334);
+float4 swell=Texture2DSampleLevel(Field,FieldSampler,uv*.43+float2(.031,-.023)*t,.83);
+// Preserve derivatives across the deployment edge. Everything below uses
+// explicit mip levels and contributes exactly zero before the film arrives.
+float aa=max(.00114,.71*fwidth(n.z));
+float window=smoothstep(.0,.27,Deploy);
+float rise=1.-smoothstep(Deploy*.91+.14,Deploy*.91+.38,.5+.5*n.z+.116*(swell.b-.5));
+float gain=window*rise*FilmLight*Contact;
+[branch] if(gain==0.) return float4(0.,0.,0.,0.);
+float3 d=n*float3(.811,1.13,.914);
+float2 st=d.xy+d.z*float2(.37,-.86)+GuardTime*float2(.071,-.062);
+float3 ripple=Field.SampleLevel(FieldSampler,st,.84).bgr-.5;
+float2 slope=mul(n+ripple*.611,(float3x3)EyeRotation).xy;
+float3 Behind=SampleEye(screenUV+slope*float2(-1.,1.45)*.00116*.45);
+float2 s=float2(.617*n.x+.482*n.y-.324*n.z, .386*n.x-.61*n.y+.492*n.z);
+float4 veil=Texture2DSampleLevel(Field,FieldSampler,s*.77+(swell.rg-.5)*.237+float2(-.049,.031)*t,1.35);
+float2 q=uv*1.15+veil.rg*.079+float2(.027,.044)*t;
+float4 detail=Texture2DSampleLevel(Field,FieldSampler,q,1.49);
+float3 delta=(swell.rbg-.5)*.417+(veil.rgb-.5)*.234+(detail.gbr-.5)*.104;
+float3 bend=normalize(n+delta);
+float3 reflected=reflect(-eye,bend);
+float away=1.-clamp(dot(normalize(ViewAxis.rgb),-eye),0.,1.);
+float side=smoothstep(.022,.294,away);
+float accent=exp2(-171.*(away-.213)*(away-.213));
+float density=saturate(swell.b*.74+veil.b*.38+detail.a*.284-.131);
+float core=pow(saturate(.37*swell.r+.69*veil.g+.174*detail.b),4.61);
+float bands=.37*veil.a+.33*swell.a+.3*detail.a;
+float clean=1.-smoothstep(.025,.23,abs(veil.b-.51));
+float path=dot(reflected,normalize(float3(-.26,.19,.947)));
+float skirt=exp2(-29.*(path-.634)*(path-.634));
+float strip=exp2(-279.*(path-.708)*(path-.708));
+float key=.331+.734*density+.216*core;
+float longitude=dot(n,float3(-2.13,3.52,1.31));
+float curtain=sin(3.75*n.z+longitude+1.97*swell.g+.752*veil.r+.63*t)+.52*swell.b-.28;
+float narrow=exp2(-194.*curtain*curtain);
+float wide=exp2(-22.*curtain*curtain);
+float tear=abs(n.z-.65+.132*sin(longitude+.62*t)+.084*(swell.g-.5)+.044*(veil.r-.5));
+float streak=exp2(-676.*tear*tear);
+float curl=exp2(-4128.*tear*tear);
+float base=abs(n.z);
+float waterline=exp2(-1.3*base*base/(.000004+aa*aa));
+float waterglow=exp2(-3140.*base*base);
+float motion=.5+.5*cos(11.4*n.y+7.16*n.x+1.82*t+5.32*swell.r);
+float depth=dot(Behind.rgb,float3(.231,.67,.099));
+float pale=lerp(.28,smoothstep(.113,.61,depth),CanRead);
+float3 deep=float3(.084,.284,.507);
+float3 blue=float3(.275,.594,.922);
+float3 ice=float3(.648,.847,.997);
+float3 silver=float3(.921,.983,1.);
+float3 colour=lerp(blue,ice,saturate(1.24*swell.g+.71*veil.a-.16));
+float3 bright=lerp(ice,silver,saturate(.37+1.27*swell.b));
+// The sheen is a function of a reflected world direction. In stereo even
+// the highlights on the same surface point have two distinct samples.
+float anim=frac(max(GuardTime-.166667,0.)*.4)*64.;
+float sample0=floor(anim),sample1=fmod(sample0+1.,64.);
+float2 chart0=float2(fmod(sample0,4.)*.25,floor(sample0*.25)*.0625);
+float2 chart1=float2(fmod(sample1,4.)*.25,floor(sample1*.25)*.0625);
+float3 ray=reflect(-eye,normalize(n+delta*lerp(.027,.173,inside)));
+// Rotate the incidence basis to the actual exterior reflection pole.
+// A fixed pole would pinch the far side into a black circle at oblique angles.
+float3 probe=float3(-.82032,0.,.5719);
+float3 tangent=float3(0.,1.,0.);
+float drift=0.;
+if(inside<.5)
+{
+    probe=Observer*rsqrt(max(1.,dot(Observer,Observer)));
+    float3 horizontal=cross(probe,float3(0.,0.,1.));
+    tangent=dot(horizontal,horizontal)<.00001?float3(0.,1.,0.):normalize(horizontal);
+    drift=.061*probe.y+.038*(probe.z-.5719)+.019*(probe.x+.82032);
+}
+float2 pole=float2(dot(ray,tangent),dot(ray,cross(tangent,probe)));
+float phi=frac(atan2(pole.y,pole.x+.000002)*.15915494+1.+drift);
+float theta=acos(clamp(dot(ray,probe),-.99999,.99999));
+float incidence=saturate((theta-1.06)*.59737+inside*(.147*(veil.b-.5)+.17*(swell.g-.5)));
+float2 chart=float2(4.+504.*phi,2.5+114.*incidence)/2048.;
+float4 beam=lerp(Texture2DSampleLevel(SheenField,SheenFieldSampler,chart0+chart,.28),
+                 Texture2DSampleLevel(SheenField,SheenFieldSampler,chart1+chart,.28),frac(anim));
+// The shore atlas affects only the equatorial line and glints. Skip its
+// two samples only when every corresponding weight is exactly zero.
+float glintWeight;
+[branch] if(inside<.5)
+    glintWeight=.683*exp2(-2763.*base*base)+.084*exp2(-592.*base*base);
+else
+    glintWeight=exp2(-535.*base*base);
+float4 shore=0.;
+[branch] if(waterline!=0. || waterglow!=0. || glintWeight!=0.)
+{
+    float longitudeUV=frac(atan2(n.y,n.x+.000002)*.15915494+1.);
+    float2 rimUV=float2(4.+504.*longitudeUV,124.)/2048.;
+    shore=lerp(Texture2DSampleLevel(SheenField,SheenFieldSampler,chart0+rimUV,.29),
+               Texture2DSampleLevel(SheenField,SheenFieldSampler,chart1+rimUV,.29),frac(anim));
+}
+float pearl=beam.r*beam.r;
+float falloff=(1.-smoothstep(2.705,2.799,theta))*smoothstep(1.06,1.518,theta);
+float tint=saturate(.661+1.42*(beam.b-.5)+.66*(veil.g-.5));
+float3 aqua=lerp(float3(.762,.895,.991),float3(.142,.528,1.),tint);
+float3 mixLight=lerp(aqua,ice,saturate(pearl*.73));
+float blade=pow(pearl,4.18);
+float pulse=pow(shore.r,6.);
+float flake=.412*shore.g*shore.g;
+float wash=smoothstep(.11,.89,shore.r);
+float glint=pow(saturate(shore.g),4.27);
+float3 lum=0.;
+float absorb=0.;
+float distortion=0.;
+float boundary=exp2(-244.*pow(abs(.5+.5*n.z-(Deploy*.91+.26)+.092*(swell.b-.5)),2.));
+[branch] if(inside<.5)
+{
+    // Exterior-only terms. The observer condition is uniform across one eye.
+    float nv=dot(n,eye);
+    float front=step(0.,nv);
+    float facing=abs(nv);
+    float lightAngle=abs(dot(bend,eye));
+    float rim=1.-saturate(facing);
+    float fr=pow(saturate(1.-lightAngle),2.48);
+    float edge=exp2(-93.*facing*facing);
+    float edgeHalo=exp2(-11.5*facing*facing);
+    float light=pow(saturate(dot(bend,normalize(float3(.16,-.51,.846)))),34.);
+    float pearly=pow(saturate(.51+.41*reflected.x+.21*reflected.y),7.);
+    float knot=pow(saturate(.63*motion+.43*veil.r+.13*detail.a),4.);
+    float shine=.046*beam.g*beam.g+.152*pearl*pearl+.057*beam.a+.336*blade+2.12*pow(pearl,9.);
+    float shoreLine=waterline*(.091+.166*wash+.918*pulse)+waterglow*(.005*wash+.144*flake+.074*pulse*shore.g);
+    shoreLine+=glint*glintWeight;
+    float3 baseLight=lerp(aqua,bright,saturate(shore.r*.89+.31*shore.g))*shoreLine;
+    float visible=lerp(.21,1.,front);
+    float keylight=front*falloff;
+    float body=(.014*fr+.011*skirt+.026*light+.008*core+.009*pearly)*(.153+.93*bands);
+    float gloss=.039*strip+.008*skirt*clean+.014*wide+.103*narrow+.113*streak+.29*curl;
+    float pool=pow(rim,3.63)+.446*fr;
+    float rimLight=(edge*(.007+.111*core)+edgeHalo*(.003+.127*knot)+.016*fr)*key;
+    lum=aqua*(body*visible+Veins*gloss*pool*key*.76)+ice*Crest*rimLight;
+    lum+=Crest*keylight*(mixLight*shine+silver*.277*blade);
+    lum+=Veins*baseLight;
+    absorb=.021*visible*(.42+bands)+.039*pool+.074*gloss+.045*edge+pale*.158*edgeHalo;
+    distortion=.021*visible+.157*edgeHalo;
+}
+else
+{
+    // Keep the centre clear of persistent opacity. The highlights run over
+    // the real surface as seen from below, with a restrained peripheral glow.
+    float edgeWeight=.058+.942*side;
+    float body=(.005*core+.008*bands+.009*skirt+.005*clean)*edgeWeight;
+    float threads=(.013*wide+.06*narrow+.044*streak+.13*curl+.044*strip)*key;
+    float glow=.006*side+.014*core*side+.006*accent*clean;
+    float trace=(.146*pearl*pearl+.042*beam.g*beam.g+.067*beam.a+.079*blade)*(.21+1.43*bands);
+    // A second, broken caustic is visible from the underside of the
+    // curved film. Use the etched world-space normal and gravity so the
+    // travelling crests stay on the guard when the viewer looks around.
+    float3 gaze=normalize(ViewAxis.rgb);
+    float3 up=normalize(float3(-gaze.z*gaze.x,-gaze.z*gaze.y,max(.001,1.-gaze.z*gaze.z)));
+    float3 fromEye=normalize(n-float3(0.,0.,.33333));
+    float meridian=dot(fromEye,up);
+    float cis=1.-saturate(dot(fromEye,gaze));
+    float bowed=cis+.832*meridian*meridian+.044*meridian-.19;
+    float path1=bowed+.093*(swell.g-.5)+.048*(veil.r-.5)+.023*(detail.b-.5);
+    float path2=path1-.034+.049*(veil.g-.5)-.034*(swell.b-.5);
+    float reflectance=pow(saturate(1.17*veil.a+.421*swell.a+.246*detail.b+.142*motion-.107),2.33);
+    float current=pow(saturate(.24+.781*motion+.481*(detail.b-.5)+.324*(swell.r-.5)),2.31);
+    float teardrop=exp2(-83.*path1*path1);
+    float feather=exp2(-583.*path1*path1);
+    float silk=exp2(-6278.*path1*path1);
+    float split=exp2(-9632.*path2*path2);
+    float sharp=exp2(-31412.*path1*path1);
+    float reach=smoothstep(.006,.089,cis)*smoothstep(-.39,-.114,meridian);
+    float border=reach*((.014+.092*reflectance)*feather+(.113*silk+.137*split)*(.116+.76*reflectance)+.256*sharp*reflectance);
+    float moving=reach*current*((.48*silk+.19*split+.177*feather)*(.212+.892*reflectance)+.032*teardrop);
+    float3 highlight=lerp(blue,bright,saturate(.21+.481*reflectance+.371*current));
+    float3 insideRim=highlight*border*Veins+lerp(aqua,silver,reflectance)*moving*Crest;
+    float wetLine=waterline*(.121+.163*motion+.266*wash+.721*pulse)+waterglow*(.012+.139*flake+.062*pulse);
+    wetLine+=.32*glint*glintWeight;
+    lum=blue*(body+.75*glow)+mixLight*Veins*threads*edgeWeight;
+    lum+=Crest*(lerp(aqua,ice,.6)*wetLine+mixLight*trace*edgeWeight*falloff);
+    lum+=ice*.014*side*bands+insideRim;
+    absorb=(.022*edgeWeight+.04*side+.109*threads+.065*glow+pale*(.042+.109*side))*key;
+    absorb+=.134*border+.18*moving;
+    distortion=.009+.071*side+.064*reach*teardrop;
+}
+lum+=colour*boundary*(.052+.042*core);
+lum+=deep*pale*absorb*.37;
+float alpha=absorb+distortion*CanRead;
+return float4((lum+Behind*distortion*CanRead)*gain,saturate(alpha*gain));
+
+}
+
+// Only the translucent film is evaluated on the smaller grid. Read the same
+// underlying eye for refraction; never resize the game scene or its coverage.
+float4 FilmAt(float2 uv)
+{
+    float3 ray=EyeRay(uv);
+    float3 normal=GuardNormal(ray);
+    return WaterSurface(normal,-ray,uv);
+}
+
+float FilmVisibility(float2 uv)
+{
+    return lerp(.38,.74,smoothstep(.14,.48,length(uv-.5)));
+}
+
+float4 CombatPS(float4 Pos:SV_POSITION):SV_Target0
+{
+#if JX_OPTICS_MODE == 3 || JX_OPTICS_MODE == 5
+    return FilmAt(Pos.xy*FilmInvExtent);
+#elif JX_OPTICS_MODE == 6
+    float2 uv=(Pos.xy-ViewBounds.xy)/ViewBounds.zw;
+    float4 wet=WaterFilm.SampleLevel(SceneEyeSampler,uv,0)*FilmVisibility(uv);
+    // Premultiplied light and transmittance. A little coverage makes bright
+    // glints visible even above a completely clear passthrough pixel.
+    wet.a=saturate(max(wet.a,.68*max(wet.r,max(wet.g,wet.b))));
+    return wet;
+#else
+    float2 uv=(Pos.xy-ViewBounds.xy)/ViewBounds.zw;
+    float4 initial=SceneEye.Load(int3(int2(Pos.xy),0));
+    float3 c=initial.rgb;
+    float3 light=0.;
+    float opacity=0.;
+#if JX_OPTICS_MODE == 0 || JX_OPTICS_MODE == 2 || JX_OPTICS_MODE == 4
+    [branch] if(LensData[11].x>0. && LensData[11].w>0.)
+    {
+#if JX_OPTICS_MODE == 4
+        float4 wet=WaterFilm.SampleLevel(SceneEyeSampler,uv,0);
+#else
+        float4 wet=FilmAt(uv);
+#endif
+        // Scale both components of the premultiplied film. Preserve the
+        // peripheral crest and the separate geometric contact ripples.
+        float filmVisibility=FilmVisibility(uv);
+        light=wet.rgb*filmVisibility;
+        opacity=wet.a*filmVisibility;
+        c=c*(1.-opacity)+light;
+    }
+#endif
+#if JX_OPTICS_MODE == 0 || JX_OPTICS_MODE == 8
+    [branch] if(LensData[54].w>0.)
+    {
+        float3 ray=EyeRay(uv);
+        light=Storm(GuardNormal(ray),-ray,mul(float3(0,0,1),transpose((float3x3)EyeRotation)),LensData[54].x,LensData[54].w);
+        light*=2.8*lerp(.70,.90,smoothstep(.12,.41,length(uv-.5)));
+        c+=light;
+    }
+#endif
+#if JX_OPTICS_MODE != 7 && JX_OPTICS_MODE != 8
+    // The low/high halves encode conservative X/Y coverage. Keep the
+    // original per-lens order and the exact radial boundary in LocalGlass.
+    uint candidates=LocalMask;
+#if JX_OPTICS_MODE == 1
+    // A lone local effect already has a tight viewport in this mode.
+    [branch] if((candidates & (candidates-1u))!=0u)
+#else
+    [branch] if(candidates!=0u)
+#endif
+    {
+        uint2 bin=min(uint2(saturate(uv)*16.),uint2(15,15));
+        candidates&=LocalBins[bin.x>>2u][bin.x&3u] & (LocalBins[bin.y>>2u][bin.y&3u]>>16u);
+    }
+    [loop] for(uint remaining=candidates;remaining!=0u;remaining&=remaining-1u)
+        c=LocalGlass(c,initial.rgb,uv,44+int(firstbitlow(remaining)));
+#endif
+#if JX_OPTICS_MODE == 0
+    [loop] for(int j=12;j<=20;j+=8)
+        if(LensData[j].w>0) c=Flight(c,uv,j);
+    [loop] for(int k=28;k<=36;k+=8)
+        if(LensData[k].w>0) c=Impact(c,uv,k);
+#endif
+#if JX_OPTICS_MODE == 0 || JX_OPTICS_MODE == 7
+    [branch] if(LensData[0].z>0.)
+        c=lerp(c,Dome(c,uv,0),lerp(.68,.90,smoothstep(.12,.41,length(uv-.5))));
+
+#endif
+    // The XR target stores transmittance until OpenXR's inverted-alpha resolve.
+    // Add coverage only for newly emitted light. Leave clear areas fully open.
+    float3 delta=max(0.,c-initial.rgb);
+    float peak=max(delta.r,max(delta.g,delta.b));
+    float cover=saturate(max(opacity,peak*1.55));
+    float a=initial.a*(1.-cover);
+    float3 roomColour=c+delta*(rcp(max(.19,1.-a))-1.);
+    return float4(lerp(c,saturate(roomColour),initial.a*initial.a),a);
+#endif
+}

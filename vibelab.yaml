@@ -1,0 +1,58 @@
+app:
+  id: "7720681362650300459"
+  name: 界隙
+  slogan: 在自己的房间挥拳破墙，让每一拳落在节拍上。
+  description: |-
+    【PICO Space Program 参赛作品】[下载《界隙》1.1 安装包（APK）](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.1/VRPico-Android-Shipping-arm64.apk)
+
+    【赛后更新】[下载《界隙》1.2 安装包（APK）](https://github.com/ZeyKG/JieXi-Download/releases/download/v1.2/VRPico-Android-Shipping-arm64.apk)
+
+    伸手转动黑洞，跟着节拍隔空挥拳，打开房间里的另一重世界。脚下还是熟悉的地板，墙外却悬着一座倒立的城市。
+
+    《界隙》是一款用双手游玩的 MR 音乐战斗游戏。等内外圈重合，单拳出击、左右连打，或抬起双手格挡。去倒悬之城迎击飞车，在天体回廊挑战双枪守卫，也可以在自由选曲里挑一首歌，走进脉冲深庭。三个场景、五首预设曲，每首都有普通和困难两种难度。
+  tags:
+    - vibelab_server_vibe_app_tag_action_shooter
+  category: game
+  # Local media template. Online media references and contact details stay outside the public repository.
+  icon: "./assets/icon.jpg"
+  landscape: "./assets/landscape.jpg"
+  detail_images:
+    - "./assets/detail-01.jpg"
+    - "./assets/detail-02.jpg"
+    - "./assets/detail-03.jpg"
+    - "./assets/detail-04.jpg"
+    - "./assets/detail-05.jpg"
+    - "./assets/detail-06.jpg"
+    - "./assets/detail-07.jpg"
+  videos:
+    - file: "./assets/gameplay.mp4"
+      cover: "./assets/video-cover.jpg"
+version:
+  name: "1.2"
+  notes: |-
+    1.2 赛后更新
+    1. 选关和谱面调整支持空间触控，左右手都能拿起元素卡牌。
+    2. 每次开局显示节奏规则，调整判定圈与目标的对齐方式。
+    3. 双手握拳、拳心向内格挡。水球可直接推掌发射，增加前推幅度以减少误触。
+    4. 调整破墙后的场景朝向，优化倒悬之城的模型并保留车辆和楼梯轮廓。
+  review_notes: |-
+    本次为 1.2 赛后独立更新，未修改原比赛记录。单人原地体验，无需游戏账号。开启手势追踪和空间权限，向左挥手跳过片头，顺时针转动大黑洞和倒悬之城入口。选择普通模式，点击开始游戏，在规则页选择准备好了。按提示向虚拟墙方向隔空挥拳，请勿接触真实墙面。抬起左腕可返回现实。UE 5.8 Android ARM64 单一安装包，安装后无需额外资源包。公开仓库不包含第三方原始资源，无法独立云构建。 展示素材沿用此前发布的模拟器开发画面。
+
+    1.2 赛后更新 APK
+    https://github.com/ZeyKG/JieXi-Download/releases/download/v1.2/VRPico-Android-Shipping-arm64.apk
+
+    1.1 历史 APK
+    https://github.com/ZeyKG/JieXi-Download/releases/download/v1.1/VRPico-Android-Shipping-arm64.apk
+
+    1.0 历史 APK
+    https://github.com/ZeyKG/JieXi-Download/releases/download/v1.0/VRPico-Android-Shipping-arm64.apk
+build:
+  repo_url: https://github.com/ZeyKG/JieXi
+  repo_visibility: public
+  tech_stack: ue
+  ai_tool: Codex CLI
+  ai_model: GPT-6
+  features:
+    - hand_tracking
+    - mixed_reality
+  teammates: []

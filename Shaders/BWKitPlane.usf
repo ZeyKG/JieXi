@@ -1,0 +1,99 @@
+#include "/Engine/Private/Common.ush"
+
+// The scene is display-referred here. Slate textures contain premultiplied
+// linear RGB. Convert before blending, as the original SVG compositor does.
+Texture2D RoomColor;
+Texture2D RoomDepth;
+Texture2D Plane0;
+Texture2D Plane1;
+Texture2D Plane2;
+Texture2D Plane3;
+Texture2D Plane4;
+Texture2D Plane5;
+Texture2D Plane6;
+Texture2D Plane7;
+SamplerState PlateSampler;
+float4 FocusRoom;
+float4 InputArea;
+float4 OutputArea;
+float4 TexelDepthCount;
+float4 PanelU[8];
+float4 PanelV[8];
+float4 PanelQ[8];
+
+float4 RoomAt(float2 uv)
+{
+    float2 p=clamp(uv*InputArea.zw,.5,InputArea.zw-.5);
+    return RoomColor.SampleLevel(PlateSampler,(InputArea.xy+p)*TexelDepthCount.xy,0);
+}
+
+float3 ToScreen(float3 x)
+{
+    return lerp(12.92*x,1.055*pow(max(1.e-6,x),1./2.4)-.055,step(.0031308,x));
+}
+
+void BlendSurface(Texture2D panel,int i,float3 st,float depth,inout float3 bg)
+{
+    if(i>=TexelDepthCount.w)return;
+    float z=dot(PanelQ[i].xyz,st);
+    if(z<.0001||z*(depth+PanelQ[i].w)<1.)return;
+    float2 uv=float2(dot(PanelU[i].xyz,st),dot(PanelV[i].xyz,st))/z;
+    if(any(uv<0.)||any(uv>1.))return;
+    float4 raw=panel.SampleLevel(PlateSampler,uv,0);
+    if(raw.a<.0005)return;
+    float3 fg=ToScreen(saturate(raw.rgb/max(.001,raw.a)));
+    float3 back=bg;
+    if(PanelV[i].w>.5 && raw.a>.4 && raw.a<.99)
+    {
+        // The glass samples the real room behind the plane, inside the
+        // alpha silhouette. Keep saturated ink and transparent margins clear.
+        float frost=smoothstep(.4,.57,raw.a)*(1.-smoothstep(.33,.8,max(max(fg.r,fg.g),fg.b)));
+        float2 stepSize=5.0/OutputArea.zw;
+        float3 room=.25*(RoomAt(st.xy+stepSize).rgb+RoomAt(st.xy-stepSize).rgb+
+                         RoomAt(st.xy+stepSize*float2(1,-1)).rgb+RoomAt(st.xy-stepSize*float2(1,-1)).rgb);
+        back=lerp(bg,room*.33+float3(.015,.018,.025),frost);
+    }
+    bg=lerp(bg,lerp(back,fg,raw.a),PanelU[i].w);
+}
+
+float4 MainPS(float4 position:SV_POSITION):SV_Target0
+{
+    float2 uv=(position.xy-OutputArea.xy)/OutputArea.zw;
+    float4 scene=RoomAt(uv);
+    float depth=1.e7;
+    if(TexelDepthCount.z>.5)
+    {
+        float2 p=(uv+float2(.5,-.5)*View.TemporalAAJitter.xy)*View.ViewRectMinAndSize.zw;
+        int2 ij=int2(View.ViewRectMinAndSize.xy+clamp(p,.5,float2(View.ViewRectMinAndSize.zw)-.5));
+        float device=RoomDepth.Load(int3(ij,0)).r;
+        if(device>0.)depth=ConvertFromDeviceZ(device);
+    }
+    float3 st=float3(uv,1.);
+    float3 bg=scene.rgb;
+    if(FocusRoom.w>.0001 && depth>68.)
+    {
+        // A soft two-ring aperture confined to the distant room. Clamping
+        // SceneColor taps to the view rect also keeps stereo eyes separate.
+        float2 px=(FocusRoom.x/1080.)*float2(OutputArea.w/OutputArea.z,1);
+        float3 low=scene.rgb*.12;
+        [unroll] for(int k=0;k<16;k++)
+        {
+            float ang=k*2.39996323;
+            float2 off=float2(cos(ang),sin(ang))*sqrt((k+.5)/16.)*px*1.92;
+            low+=RoomAt(uv+off).rgb*(.88/16.);
+        }
+        float edge=smoothstep(.24,.75,length(uv-float2(.51,.43)));
+        low=lerp(low,float3(.020,.027,.051),FocusRoom.y);
+        low=lerp(low,float3(.016,.020,.024),FocusRoom.z*(.08+.77*edge));
+        bg=lerp(bg,low,FocusRoom.w*smoothstep(68.,95.,depth));
+    }
+    BlendSurface(Plane0,0,st,depth,bg);
+    BlendSurface(Plane1,1,st,depth,bg);
+    BlendSurface(Plane2,2,st,depth,bg);
+    BlendSurface(Plane3,3,st,depth,bg);
+    BlendSurface(Plane4,4,st,depth,bg);
+    BlendSurface(Plane5,5,st,depth,bg);
+    BlendSurface(Plane6,6,st,depth,bg);
+    BlendSurface(Plane7,7,st,depth,bg);
+    return float4(bg,scene.a);
+}

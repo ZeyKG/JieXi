@@ -1,0 +1,208 @@
+// Coordinates are directions in the initial eye's basis, shared by both stereo views.
+#ifndef JX_ASTRAL_EYE_SKY
+#define JX_ASTRAL_EYE_SKY
+
+float JXAstralReferenceFrame(Texture2D flow, SamplerState sampleState, float2 uv, float frame)
+{
+    float tile = floor(frame / 3.);
+    float channel = frame - tile * 3.;
+    float2 cell = float2(fmod(tile, 4.), floor(tile / 4.));
+    float3 packed = Texture2DSampleLevel(flow, sampleState, (cell + uv) / float2(4., 8.), 0).rgb;
+    return channel < .5 ? packed.r : (channel < 1.5 ? packed.g : packed.b);
+}
+
+float3 JXAstralPrism(Texture2D filaments, SamplerState sampleState, float2 uv,
+                     float2 gradX, float2 gradY, float2 offset, float tint)
+{
+    float2 first = Texture2DSampleGrad(filaments, sampleState, uv - offset * .4, gradX, gradY).rg;
+    float2 second = Texture2DSampleGrad(filaments, sampleState, uv + offset * .6, gradX, gradY).rg;
+    float a = dot(first, float2(1.18, .67));
+    float b = dot(second, float2(1.18, .67));
+    float pearl = .81 * min(a,b) + .095 * (a+b);
+    float3 body = lerp(float3(.90,.96,1.03), float3(1.025,.985,.96), tint) * pearl;
+    float3 blue = float3(.41,.60,.88) * max(0.,a-b);
+    float3 violet = float3(.76,.54,.82) * max(0.,b-a);
+    return body + blue + violet;
+}
+
+// A broad, tapering wake follows each expanding crest.
+float JXAstralWave(float distance, float radius, float width)
+{
+    float fromCrest = distance - radius;
+    float span = width * lerp(1.30,.71,smoothstep(-.03,.06,fromCrest));
+    float z = fromCrest / span;
+    return exp2(-2.8 * z * z);
+}
+
+// Spread the leading hem across the breach, including the remaining wall
+// either side of it. This material field is shared by the sky and intact plaster.
+float3 JXAstralBreachHem(Texture2D filaments, SamplerState sampleState, float3 ray, float beat)
+{
+    float life = smoothstep(7.9, 10.1, beat) * (1. - smoothstep(16.1, 22.8, beat));
+    [branch] if (life <= 0.) return 0.;
+    float lon = atan2(ray.y, max(.10, ray.x));
+    float arc = abs(lon);
+    float lat = asin(clamp(ray.z, -1., 1.));
+    float travel = smoothstep(8.05, 16.9, beat);
+    float sweep = .20 + 1.17 * travel;
+    float wing = sin(min(arc * 1.7, 2.6));
+    float ripple = sin(4.2 * lon - travel * 1.25);
+    float center = -.05 - (.14 + .065 * travel) * wing + .061 * wing * ripple;
+    float delta = lat - center;
+    float feather = exp2(-1.35 * delta * delta / (.13 * .13));
+    float curl = delta - (.20 + .06 * ripple) * wing;
+    float fold = exp2(-2.0 * curl * curl / (.15 * .15));
+    float spread = JXAstralWave(arc, sweep, .22 + .17 * travel);
+    float afterglow = .22 * (1. - smoothstep(sweep - .14, sweep + .08, arc));
+    float edge = smoothstep(.225,.42,arc) * (spread + afterglow);
+    float band = life * edge * (.82 * feather + .38 * fold) * smoothstep(.14,.41,ray.x);
+    float halfSpan = .60 + .54 * travel;
+    float2 uv = float2(.19 + .50 * lon / halfSpan, .24 + 1.02 * lat / halfSpan + .082 * ripple);
+    float2 gradX = ddx(uv);
+    float2 gradY = ddy(uv);
+    [branch] if (band < .0015) return 0.;
+    return band * 1.65 * JXAstralPrism(filaments, sampleState, uv, gradX, gradY,
+                                       float2(.0009,.00275), .57 + .23 * ripple);
+}
+
+// Trace both hems of the filmed plume around the listener. Measured about the
+// bisector of the eye and world up, either side is a single uninterrupted path
+// from the face (angle zero), past the shoulder, to the zenith (angle pi).
+float3 JXAstralCanopy(Texture2D filaments, SamplerState sampleState, float3 ray, float beat)
+{
+    float3 breach = JXAstralBreachHem(filaments, sampleState, ray, beat);
+    float life = smoothstep(10.6, 15.2, beat) * (1. - smoothstep(24.4, 29.3, beat));
+    [branch] if (life <= 0.) return breach;
+    float advance = smoothstep(11.9, 25.2, beat);
+    const float2 pole = float2(.78801075, .61566148);
+    float axis = dot(ray.xz, pole);
+    float2 plane = float2(dot(ray.xz, float2(pole.y, -pole.x)), ray.y);
+    float planarSq = max(dot(plane, plane), .000001);
+    float2 radial = plane * rsqrt(planarSq);
+    float theta = atan2(plane.y, abs(plane.x) + abs(plane.y) < .00001 ? .00001 : plane.x);
+    float along = abs(theta);
+    float sinA = radial.y, cosA = radial.x;
+    // Bow down towards ear height on the sides and curl back up overhead. Small
+    // left/right offsets die away where the two wings touch above the listener.
+    float shoulder = sinA * sinA;
+    float center = .78801075 - .585 * shoulder + .093 * shoulder * cosA
+                 + sinA * shoulder * (.035 + .021 * advance)
+                 + .045 * shoulder * sin(3. * theta + .31 * beat);
+    float across = (axis - center) * rsqrt(max(.25, 1. - center * center));
+    float behind = 3.73 * advance - along + .085 * sinA;
+    float reveal = smoothstep(-.17, .20, behind);
+    float wake = 1. - .93 * smoothstep(.38, 1.75, behind);
+    float width = (.142 + .046 * shoulder + .025 * cos(4. * theta - .6))
+                * (.70 + .30 * smoothstep(-.07, .51, behind));
+    float section = across / width;
+    float band = life * reveal * wake * exp2(-1.45 * section * section)
+               * smoothstep(.31, .88, along);
+
+    // Two whole turns of the seamless 4K sheet meet at the crown. Differentiate
+    // the direction on the circle so crossing the angle cut cannot blur the hem.
+    float2 tangent = float2(-plane.y, plane.x) / planarSq;
+    float2 drift = float2(-.19 * sinA * advance + .014 * across - .004 * beat,
+                           .078 * sin(3. * theta + .69 * advance)
+                         + .039 * cos(5. * theta - .40 * advance) + 1.12 * across);
+    float2 gradX = ddx(drift) + float2(.318309886 * dot(tangent, ddx(plane)), 0.);
+    float2 gradY = ddy(drift) + float2(.318309886 * dot(tangent, ddy(plane)), 0.);
+    [branch] if (band < .0008) return breach;
+    float2 uv = float2(.305 + theta * .318309886, .48) + drift;
+    float2 offset = float2(.00086, .00285) * (.73 + .46 * saturate(abs(section)));
+    float tint = .51 + .28 * sin(2. * theta - .18 * beat);
+    return breach + 1.72 * band * JXAstralPrism(filaments, sampleState, uv, gradX, gradY, offset, tint);
+}
+
+float3 JXAstralSkyLayers(Texture2D filaments, SamplerState filamentSampler, Texture2D flow,
+                        SamplerState flowSampler, float3 ray, float time, float tempo,
+                        float music, out float eyeWeave)
+{
+    float beat = 32. * frac(time * tempo / (60. * 32.));
+    float gather = smoothstep(7., 13.8, beat) * (1. - smoothstep(16., 21., beat));
+    float bloom = smoothstep(12.1, 20.6, beat) * (1. - smoothstep(21.9, 29., beat));
+    float embers = smoothstep(22.5, 27.5, beat) * (1. - smoothstep(29.4, 32., beat));
+    float retreat = smoothstep(28.7, 32., beat);
+
+    float lon = atan2(ray.y, abs(ray.x) + abs(ray.y) < .00001 ? .00001 : ray.x);
+    float lat = asin(clamp(ray.z, -1., 1.));
+    float arc = abs(lon);
+    // The wings share a slightly bent spine. Their volume swells once in eight bars.
+    float curl = sin(2.8 * lon - .42 * time) + .48 * sin(5.1 * lon + .27 * time);
+    float spine = sin(2. * lon) * (.014 + .064 * bloom) + sin(lon) * .032 * gather
+                + (.024 + .026 * bloom) * curl * smoothstep(.08,.46,arc);
+    float height = lat - spine;
+    float halfWidth = 1.18 + .47 * bloom - .20 * embers;
+    float halfHeight = .57 - .048 * gather + .41 * bloom - .064 * embers;
+    // The atlas omits its original eye. As the wings expand, keep that matte
+    // underneath the replacement iris and let the filmed folds touch the lids.
+    float coreFit = 1. + (.18 + .60 * bloom) * exp2(-6. * (lon * lon + height * height));
+    float2 uv = .5 + (.5 * coreFit) * float2(lon / halfWidth, -height / halfHeight);
+    float border = min(min(uv.x, 1. - uv.x), min(uv.y, 1. - uv.y));
+    float film = 0.;
+    [branch] if (border > 0.)
+    {
+        // The filmed shape modulates the ribbon density. Its slow opening and
+        // return leave the separate, high-resolution weave free to keep moving.
+        float frame = .31 * beat + 5.8 * smoothstep(6., 14.5, beat)
+                    + 15. * smoothstep(12.1, 22., beat) + 27. * smoothstep(22., 29.5, beat);
+        float2 safeUV = clamp(uv, .002, .998);
+        float first = floor(frame);
+        float density = lerp(JXAstralReferenceFrame(flow, flowSampler, safeUV, first),
+                             JXAstralReferenceFrame(flow, flowSampler, safeUV, first + 1.), frac(frame));
+        if (retreat > 0.)
+            density = lerp(density, JXAstralReferenceFrame(flow, flowSampler, safeUV, 0.), retreat);
+        film = pow(saturate(density), 1.18) * smoothstep(0., .105, border);
+    }
+
+    // The front fold follows the filmed wings where they lead into the canopy.
+    float tip = 1.12 + .76 * bloom - .25 * embers;
+    float taper = 1. - smoothstep(.18, tip + .17, arc);
+    float bow = .60 + .40 * sin(min(arc * 2.8, 3.14));
+    float bandWidth = (.080 + .159 * bloom) * (.67 + .33 * taper);
+    float bandDist = (height - .027 * sin(3.8 * lon + .31 * time)) / bandWidth;
+    float ribbon = exp2(-2. * bandDist * bandDist) * (1. - smoothstep(tip - .30, tip + .17, arc)) * bow;
+
+    // Launch two feathered waves near the iris. Geometry, coverage and mapped
+    // texture expand together so the bright folds move away from the eye.
+    float2 fan = float2(.77 * lon, 1.42 * height);
+    float radius = length(fan);
+    float2 outward = fan / max(.048, radius);
+    float flareShape = 1. + .26 * outward.x * outward.y
+                     + .13 * (2. * outward.x * outward.x - 1.) * sin(4.4 * height - .19 * time)
+                     + .075 * outward.y * curl;
+    float distance = radius * flareShape;
+    float firstBurst = smoothstep(8.05, 17.55, beat);
+    float secondBurst = smoothstep(13.1, 23.2, beat);
+    float firstLife = smoothstep(7.9,9.05,beat) * (1. - smoothstep(14.6,18.6,beat));
+    float secondLife = smoothstep(12.9,14.7,beat) * (1. - smoothstep(20.3,24.7,beat));
+    float first = firstLife * JXAstralWave(distance,.135 + 1.21 * firstBurst,.128 + .14 * firstBurst);
+    float second = secondLife * JXAstralWave(distance,.142 + 1.31 * secondBurst,.144 + .172 * secondBurst);
+    float front = smoothstep(.04,.62,ray.x);
+    float seam = smoothstep(.082,.18,radius);
+    float wave = seam * front * (1.04 * first + .92 * second);
+    float sweep = (firstLife * firstBurst + secondLife * secondBurst) * .30;
+    float2 spreadUV = float2(.53 * lon, 1.07 * height) / (1. + sweep);
+    float2 weaveUV = float2(.34 - .009 * time, .54) + spreadUV
+                   + float2(.055 * bloom * sin(2.2 * lon),
+                            .079 * sin(2.7 * lon + .44 * time) + .026 * curl)
+                   - outward * (.143 * first + .166 * second);
+    float2 gradX = ddx(weaveUV);
+    float2 gradY = ddy(weaveUV);
+    float shape = .49 + .51 * saturate(2.9 * film + ribbon);
+    float support = (.12 + .25 * bloom) * ribbon + saturate(1.65 * film) * (.82 + .29 * bloom)
+                  + 1.10 * wave * shape;
+    float halo = exp2(-7. * arc * arc - 27. * height * height);
+    float3 sky = float3(.00054, .00069, .00123) + halo * float3(.00053, .00043, .00108);
+    eyeWeave = saturate(1.35 * film);
+    [branch] if (support > .001)
+    {
+        float split = .00128 + .00162 * bloom;
+        float tint = .51 + .28 * sin(3.1 * lon + .35 * time);
+        float3 folds = JXAstralPrism(filaments, filamentSampler, weaveUV, gradX, gradY,
+                                     float2(.38,1.) * split, tint);
+        sky += (1.24 + .12 * music) * support * folds;
+        eyeWeave = saturate(eyeWeave + support * folds.b);
+    }
+    return sky + JXAstralCanopy(filaments, filamentSampler, ray, beat);
+}
+#endif

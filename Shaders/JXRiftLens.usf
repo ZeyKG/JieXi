@@ -1,0 +1,351 @@
+#include "/Engine/Private/Common.ush"
+
+Texture2DMS<float4> RiftOpaqueMS;
+
+float4 ResolveOpaquePS(float4 Position : SV_POSITION) : SV_Target0
+{
+    uint Width, Height, Samples;
+    RiftOpaqueMS.GetDimensions(Width, Height, Samples);
+    float4 Sum = 0.;
+    [loop] for (uint I=0; I<Samples; ++I)
+        Sum += RiftOpaqueMS.Load(int2(Position.xy), I);
+    return Sum/float(Samples);
+}
+
+uint RiftOpaquePass;
+Texture2D RiftScene;
+SamplerState RiftSampler;
+float2 RiftTexelSize;
+float4 RiftInputRect;
+float4 RiftOutputRect;
+float4 RiftCenterRadius;
+float4 RiftMotion;
+float4 RiftEyeLocal;
+float4 RiftSource;
+float4 RiftForward;
+float4 RiftRight;
+float4 RiftUp;
+Texture2D RiftDepth;
+float4x4 RiftWorldToRoom;
+float4 RiftRoomBounds;
+Texture2D RiftGlyphs;
+SamplerState RiftGlyphSampler;
+float4 RiftGesture;
+float4 RiftPose[5];
+float4 RiftAxis[5];
+float4 RiftDye[5];
+float4 RiftGateMotion[5];
+
+Texture2D RiftLabels;
+
+float RiftWord(float2 Q, float Row, float Pitch, float PixelRadius)
+{
+    float Scale = 208./Pitch;
+    float2 Text = float2(Q.x,-Q.y)*Scale;
+    if (abs(Text.y)>119. || abs(Text.x)>938.) return 0.;
+    float Footprint = max(1.,Scale/max(PixelRadius,1.));
+    float LOD = clamp(log2(Footprint)-1.6,0.,3.86);
+    float2 St = (float2(1024.,128.+Row*256.)+Text)/2048.;
+    // Resolve narrow strokes at oblique viewing angles. Keep the slightly
+    // heavier weight confined to the smaller projected sizes.
+    float Alpha = 0.;
+    [unroll] for (int Y=-1; Y<=1; ++Y)
+        [unroll] for (int X=-1; X<=1; ++X)
+            Alpha += RiftGlyphs.SampleLevel(RiftGlyphSampler,St+
+                float2(X,Y)*min(Footprint,32.)/(3.*2048.),LOD).r;
+    float Weight = smoothstep(3.,14.,Footprint);
+    return saturate((Alpha/9.-.012)*lerp(1.37,2.92,Weight));
+}
+
+float RiftTitle(float2 Q, float Cell, float PixelRadius)
+{
+    // Read the unhighlighted row for stable names, independent of focus.
+    // The two utility cells have separate number bands above their names.
+    if (Cell>=3.)
+    {
+        Q.y-=.19;
+        if (Q.y>.07) return 0.;
+    }
+    if (max(abs(Q.x),abs(Q.y))>.97) return 0.;
+    float2 Sheet = float2(2048.,1536.);
+    float2 Base = float2(fmod(Cell,4.),floor(Cell*.25))*512.+256.;
+    float2 St = (Base+float2(Q.x,-Q.y)*256.)/Sheet;
+    float Footprint = clamp(256./max(PixelRadius,1.),1.,16.);
+    float Coverage = 0.;
+    [unroll] for (int Y=-1; Y<=1; ++Y)
+        [unroll] for (int X=-1; X<=1; ++X)
+        {
+            float4 Mask=RiftLabels.SampleLevel(RiftGlyphSampler,St+float2(X,Y)*Footprint/(3.*Sheet),0.);
+            Coverage += Mask.a*step(.001,Mask.r);
+        }
+    return saturate(Coverage*(1.+.32*smoothstep(3.,10.,Footprint))/9.);
+}
+
+float RiftReach(float Strength)
+{
+    return 1.56+1.45*Strength;
+}
+
+float RiftGatePower(float Phase, float Turn)
+{
+    return .31*smoothstep(0.,.7,Phase)+.34*smoothstep(0.,1.,Turn);
+}
+
+// Inverse screen mapping. A point at output radius r sees a more distant
+// point in the room. The radial map never folds or steps at the outer edge.
+// y is a gradual camera blend for the passthrough underlay on mobile.
+float3 RiftInflow(float R,float Strength,float Tide)
+{
+    float Span=RiftReach(Strength)-1.;
+    float T=saturate((R-1.)/Span);
+    // A steeper inner spiral with a cubic tail. A radial derivative
+    // above zero keeps a straight edge from folding back over itself.
+    float Tail=1.-T;
+    float F=Tail*Tail*Tail/(1.+.18*T);
+    float Pull=Span*F*(.259+.010*Tide);
+    float Curl=F*(.53+1.06*Strength)*(.98+.065*Tide);
+    return float3(1.+Pull/max(1.,R),Tail*Tail*(1.+1.18*T),Curl);
+}
+
+// Absorption follows the same finite support as the displaced image.
+// Both value and slope reach zero at the undisturbed edge.
+float RiftAbsorption(float R,float Strength)
+{
+    float N=max(0.,R-1.);
+    float T=saturate(N/(RiftReach(Strength)-1.));
+    return exp2(-N*(4.55-1.15*Strength))*(1.-smoothstep(.46,1.,T));
+}
+
+float4 RiftRead(float2 ViewUV)
+{
+    // Clamp to this view's pixel centers, including side-by-side stereo.
+    float2 Pixel = clamp(ViewUV * RiftInputRect.zw, 0.5, RiftInputRect.zw - 0.5);
+    return RiftScene.SampleLevel(RiftSampler, (RiftInputRect.xy + Pixel) * RiftTexelSize, 0);
+}
+
+// Match the original UI brightness in the opaque pass. Leave the room
+// in scene colour throughout so the warp preserves even bright highlights.
+float3 RiftInk(float3 Colour)
+{
+    if (RiftOpaquePass == 0) return Colour;
+    float3 Y = Colour*Colour;
+    return .55*Y/max(.165,1.-Y);
+}
+
+float2 RiftRotate(float2 V, float Angle)
+{
+    float S, C;
+    sincos(Angle, S, C);
+    return C * V + S * float2(-V.y, V.x);
+}
+#include "/Project/JXAccretion.ush"
+
+// Linear distance along a ray. Convert the post-tonemap coordinates
+// to the corresponding depth buffer pixel before reconstructing world Z.
+float RiftRange(float2 UV, float3 D)
+{
+    if (RiftRoomBounds.w<.5) return 1.e7;
+    float2 DepthUV = RiftOpaquePass != 0 ? UV : UV + float2(.5,-.5)*View.TemporalAAJitter.xy;
+    int2 Pixel = int2(View.ViewRectMinAndSize.xy + clamp(DepthUV*View.ViewRectMinAndSize.zw,
+        .5, float2(View.ViewRectMinAndSize.zw)-.5));
+    float DeviceZ = RiftDepth.Load(int3(Pixel,0)).r;
+    return DeviceZ>0. ? ConvertFromDeviceZ(DeviceZ)/max(.0001,dot(D,RiftForward.xyz)) : 1.e7;
+}
+
+
+// Preserve the original disc, tide, grazing light and gate enamel.
+float3 RiftQuietLens(float2 UV, float2 Delta, float2 Q, float R, float Seconds, float Strength)
+{
+    float2 Axis = Q/max(R,.001);
+    float Tide = sin(dot(Axis,float2(3.6,1.1))+Seconds*.62)
+               + .39*sin(dot(Axis,float2(-2.4,4.1))-Seconds*.83);
+    float Interior = .003+.034*pow(saturate(R),10.);
+    float AA = max(.004, .85*R/max(1.,length(Delta*RiftOutputRect.zw)));
+    if(R<=1.-AA) return Interior.xxx;
+    float3 Flow = RiftInflow(R, Strength, Tide);
+    float2 Scale = float2(RiftRight.w,-RiftUp.w);
+    float2 Offset = Delta*Scale;
+    float2 Bent = RiftRotate(Offset,Flow.z)*Flow.x;
+    float2 SampleUV = UV+(Bent-Offset)/Scale;
+    float2 Margin = min(SampleUV,1.-SampleUV);
+    float Weight = smoothstep(0.,.05,min(Margin.x,Margin.y));
+    Weight *= smoothstep(69.,74.,RiftRange(saturate(SampleUV),RiftForward.xyz));
+    float3 Room = lerp(RiftRead(UV).rgb,RiftRead(SampleUV).rgb,Weight);
+    float Rim = exp(-abs(R-1.045)*76.);
+    float Caustic = exp(-abs(R-1.22-.025*Tide)*12.);
+    float Shadow = RiftAbsorption(R,Strength);
+    float2 Highlight = RiftRotate(float2(.64,.76),RiftMotion.y-1.5707963);
+    float Glint = .46+.43*dot(Axis,Highlight)+.08*Tide;
+    float3 Glass = lerp(Room,Interior.xxx,Shadow) + (.19+.38*Glint)*Rim+.072*Glint*Caustic;
+    return lerp(Interior.xxx,Glass,smoothstep(1.-AA,1.+AA,R));
+}
+
+// Work relative to each eye. UV is view-local, including in a packed stereo target.
+float2 RiftProject(float3 Local, float3 F, float3 Right, float3 Up, float2 Principal)
+{
+    return Principal + float2(dot(Local,Right),dot(Local,Up)) /
+        (max(.025,dot(Local,F))*float2(2.*RiftRight.w,-2.*RiftUp.w));
+}
+
+float3 RiftSurge(float2 UV, float2 Center, float Pulse, float3 Original)
+{
+    float2 Aspect = float2(RiftOutputRect.z/RiftOutputRect.w,1.);
+    float2 P = (UV-Center)*Aspect;
+    float R = length(P);
+    // The entry pulse also uses only scene colour.
+    float Pinch = Pulse/(.44+R*R);
+    float2 Pull = RiftRotate(P,Pinch*(.84+.14*sin(8.*R-5.*Pulse)))/(1.+.63*Pinch);
+    float2 Source = Center + Pull/Aspect;
+    if (RiftRange(saturate(Source),RiftForward.xyz)<69.) return Original;
+    float3 Bent = RiftRead(Source).rgb;
+    return lerp(Original,Bent,smoothstep(0.,.13,Pulse));
+}
+
+float3 RiftGateLens(float2 UV, float2 Delta, float2 Q, float R, float Seconds,
+                    float Spin, float3 Dye, float Phase, float Power)
+{
+    float Colour = smoothstep(.55,1.,Phase);
+    float2 Axis = RiftRotate(Q,-Spin)/max(.001,R);
+    float Tide = .5+.5*sin(3.8*Axis.y+2.1*Axis.x+.66*Seconds);
+    float Band = smoothstep(.997,1.062,R)*(1.-smoothstep(1.18,1.54+.19*Tide,R));
+    float Amount = Colour*Band;
+    float3 Lens = RiftQuietLens(UV,Delta,Q,R,Seconds,Power);
+    [branch] if (Amount>.0001)
+    {
+        float Sheen = .16+.24*Tide;
+        float Lacquer = dot(Dye,float3(.25,.62,.13));
+        float3 Ink = lerp(Lacquer.xxx,Dye,.72);
+        float3 Glass = Ink*(.76+.24*Tide) + .26*Lens + .18*Sheen;
+        float Silk = exp(-abs(R-1.12-.025*Tide)*32.);
+        Glass += .075*Silk*(.43+.57*Axis.y);
+        Lens = lerp(Lens,saturate(Glass),Amount*(.64+.23*Sheen));
+    }
+    return Lens;
+}
+
+float3 RiftGateType(float3 Lens, float2 Q, float R, float PixelRadius,
+                    int I, float4 Motion)
+{
+    // Let the first clean silhouette read before showing its name.
+    float Labels = smoothstep(.49,.69,Motion.x)*smoothstep(.80,.995,RiftGesture.w);
+    if (Labels<=0. || R>1.12) return Lens;
+    float Hint = Motion.z*Motion.w;
+    float Name = RiftTitle(Q-float2(0.,.14*Hint),float(I),PixelRadius);
+    // Focus changes the text colour alone.
+    float3 TitleInk = lerp(float3(1.,1.,1.),float3(.64,.86,1.),Motion.z);
+    Lens = lerp(Lens,RiftInk(TitleInk),Name*Labels);
+    if (Motion.z>0.)
+    {
+        float Guide = RiftWord(Q+float2(0.,.375),Motion.w>.5 ? 6. : 5.,.298,PixelRadius);
+        float3 Fine = lerp(float3(.97,.99,1.),float3(1.,.58,.35),Motion.w);
+        Lens = lerp(Lens,RiftInk(Fine),Guide*Motion.z*Labels);
+    }
+    if (Motion.y>0.)
+    {
+        float Theta = frac(atan2(Q.x,Q.y)/6.2831853+1.);
+        float Line = 1.-smoothstep(.009,.018+1./max(PixelRadius,1.),abs(R-.95));
+        float Arc = 1.-smoothstep(Motion.y-.008,Motion.y+.001,Theta);
+        Lens = lerp(Lens,RiftInk(float3(1.,.43,.26)),Labels*Line*Arc);
+    }
+    return Lens;
+}
+
+float4 MainPS(float4 Position : SV_POSITION) : SV_Target0
+{
+    float2 Pixel = Position.xy - RiftOutputRect.xy;
+    float2 UV = Pixel / RiftOutputRect.zw;
+    float4 Scene = RiftRead(UV);
+    float Seconds = RiftMotion.w;
+    if (RiftSource.w > .5)
+        return float4(JXAccretionImage(Pixel, RiftOutputRect.zw, Seconds), Scene.a);
+
+    float3 F = RiftForward.xyz;
+    float3 Right = RiftRight.xyz;
+    float3 Up = RiftUp.xyz;
+    float3 Eye = RiftEyeLocal.xyz;
+    float2 Slope = RiftCenterRadius.z > 0. ? float2(dot(-Eye,Right),dot(-Eye,Up))/max(.001,dot(-Eye,F)) : 0.;
+    float2 Principal = RiftCenterRadius.xy - Slope/float2(2.*RiftRight.w,-2.*RiftUp.w);
+    Slope += (UV-RiftCenterRadius.xy)*float2(2.*RiftRight.w,-2.*RiftUp.w);
+    float3 D = normalize(F + Right*Slope.x + Up*Slope.y);
+    float3 LocalEye = mul(float4(Eye,0.),RiftWorldToRoom).xyz;
+    float3 LocalDir = mul(float4(D,0.),RiftWorldToRoom).xyz;
+    float3 LF = mul(float4(F,0.),RiftWorldToRoom).xyz;
+    float3 LR = mul(float4(Right,0.),RiftWorldToRoom).xyz;
+    float3 LU = mul(float4(Up,0.),RiftWorldToRoom).xyz;
+    float Range = RiftRange(UV,D);
+    // Keep foreground hands and their original MSAA coverage during the
+    // entry pulse as well. Translucent glove particles are drawn later.
+    if (RiftOpaquePass != 0 && Range<69.) discard;
+    float3 Direct = Scene.rgb;
+    if (RiftGesture.y>.5 && RiftGesture.z>0.)
+    {
+        int Selected = clamp((int)RiftGesture.y-1,0,4);
+        float3 Toward = RiftPose[Selected].xyz-LocalEye;
+        float2 CenterUV = RiftProject(Toward,LF,LR,LU,Principal);
+        Scene.rgb = RiftSurge(UV,saturate(CenterUV),RiftGesture.z,Direct);
+    }
+    // Preserve the nearest core when the refracted areas overlap.
+    float Protected = 0.;
+    [loop] for (int Layer=0; Layer<=5; ++Layer)
+    {
+        int Owner = Layer;
+        int I = max(0,Owner-1);
+        bool Main = Owner==0;
+        float4 Dye = RiftDye[I];
+        float Visibility = RiftMotion.z*(Main ? RiftGesture.w : Dye.w);
+        if (Visibility<.001) continue;
+        float4 Pose = Main ? float4(0.,0.,0.,RiftEyeLocal.w) : RiftPose[I];
+        if (Pose.w<.001) continue;
+        float4 Axis = Main ? float4(1.,0.,RiftMotion.y,0.) : RiftAxis[I];
+        float4 Motion = Main ? 0. : RiftGateMotion[I];
+        float3 To = Pose.xyz-LocalEye;
+        float Denom = dot(LocalDir.xy,Axis.xy);
+        float Distance = abs(Denom)>.0001 ? dot(To.xy,Axis.xy)/Denom : -1.;
+        float3 Offset = Distance*LocalDir-To;
+        float2 Q = float2(dot(Offset.xy,float2(-Axis.y,Axis.x)),Offset.z)/Pose.w;
+        float R2 = dot(Q,Q);
+        float ForwardZ = dot(To,LF);
+        bool Chosen = !Main && Owner==int(RiftGesture.y);
+        bool OnDisk = Distance>.1 && ForwardZ>.1 && R2<17. && (Chosen || Distance<Range+2.);
+        [branch] if (!Main)
+        {
+            float Power = RiftGatePower(Motion.x,Motion.y);
+            float Limit = RiftReach(Power);
+            if (!OnDisk || R2>=Limit*Limit) continue;
+            float R = sqrt(R2);
+            float Cover = Chosen ? 1. : smoothstep(-2.,0.,Range-Distance);
+            Cover *= 1.-smoothstep(1.56,Limit,R);
+            if (!Chosen) Cover *= 1.-Protected*smoothstep(1.,1.76,R);
+            if (Cover<.001) continue;
+            float2 Centre = RiftProject(To,LF,LR,LU,Principal);
+            float RadiusPx = Pose.w*RiftOutputRect.z/(2.*RiftRight.w*max(.1,ForwardZ));
+            float3 Lens = RiftGateLens(UV,UV-Centre,Q,R,RiftMotion.w+Axis.w,Axis.z,Dye.rgb,Motion.x,Power);
+            Lens = RiftGateType(Lens,Q,R,RadiusPx,I,Motion);
+            Scene.rgb = lerp(Scene.rgb,Lens,Cover*Visibility);
+            Protected = max(Protected,Cover*Visibility*(1.-smoothstep(1.18,1.98,R)));
+            continue;
+        }
+        // The competition guide is wider than the idle distortion. Keep
+        // its whole line when culling the annulus, even at its outer corners.
+        float Limit = RiftReach(RiftMotion.x);
+        bool InGuide = RiftGesture.x>0. && abs(Q.y-2.47)<.35 && abs(Q.x)<2.70;
+        if (!OnDisk || (!InGuide && R2>Limit*Limit)) continue;
+        float R = sqrt(R2);
+        float PixelRadius = Pose.w*RiftOutputRect.z/(2.*RiftRight.w*max(.1,ForwardZ));
+        float DiskVisible = smoothstep(-2.,0.,Range-Distance);
+        float3 Quiet = RiftQuietLens(UV,UV-RiftCenterRadius.xy,Q,R,Seconds,RiftMotion.x);
+        if (RiftGesture.x>0.)
+        {
+            float Guide = RiftWord(Q-float2(0.,2.47),4.,.59,PixelRadius);
+            Quiet = lerp(Quiet,RiftInk(1.),Guide*RiftGesture.x);
+        }
+        Scene.rgb = lerp(Scene.rgb,Quiet,Visibility*DiskVisible);
+        Protected = DiskVisible*Visibility*(1.-smoothstep(1.12,1.68,R));
+    }
+    if (RiftOpaquePass != 0)
+    {
+        // Leave untouched samples outside the lens intact in the MSAA buffer.
+        if (all(Scene.rgb == Direct)) discard;
+    }
+    return Scene;
+}

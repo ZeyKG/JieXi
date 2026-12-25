@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root xmlns:android="http://schemas.android.com/apk/res/android">
+    <init>
+        <setStringFromProperty result="JXPackage" ini="Engine" section="/Script/AndroidRuntimeSettings.AndroidRuntimeSettings" property="PackageName" default=""/>
+        <setBoolIsEqual result="bJXFocus3" arg1="$S(JXPackage)" arg2="com.betweenworlds.jiexi.focus3"/>
+    </init>
+    <androidManifestUpdates>
+        <if condition="bJXFocus3">
+            <true>
+                <log text="JieXi: adding VIVE standalone capabilities and OpenXR broker queries"/>
+                <addFeature android:name="wave.feature.handtracking" android:required="true"/>
+                <addElements tag="application">
+                    <meta-data android:name="com.htc.vr.content.NumDoFHmd" android:value="6DoF"/>
+                    <meta-data android:name="com.htc.vr.content.NumDoFController" android:value="6DoF"/>
+                </addElements>
+                <addElements tag="queries">
+                    <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker"/>
+                    <intent><action android:name="org.khronos.openxr.OpenXRRuntimeService"/></intent>
+                    <intent><action android:name="org.khronos.openxr.OpenXRApiLayerService"/></intent>
+                </addElements>
+                <loopElements tag="intent-filter">
+                    <setBool result="bJXLauncher" value="false"/>
+                    <loopElements tag="category">
+                        <setStringFromAttribute result="JXCategory" tag="$" name="android:name"/>
+                        <setBoolIsEqual result="bJXLauncherCategory" arg1="$S(JXCategory)" arg2="android.intent.category.LAUNCHER"/>
+                        <if condition="bJXLauncherCategory">
+                            <true><setBool result="bJXLauncher" value="true"/></true>
+                        </if>
+                    </loopElements>
+                    <if condition="bJXLauncher">
+                        <true>
+                            <setElement result="JXViveCategory" value="category"/>
+                            <addAttribute tag="$JXViveCategory" name="android:name" value="com.htc.intent.category.VRAPP"/>
+                            <addElement tag="$" name="JXViveCategory"/>
+                        </true>
+                    </if>
+                </loopElements>
+            </true>
+        </if>
+    </androidManifestUpdates>
+</root>
